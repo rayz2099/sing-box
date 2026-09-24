@@ -78,8 +78,13 @@ func readPath(path string) ([]byte, error) {
 	return content, nil
 }
 
-// resolveProfile 取数顺序: builtin → cache → path(缺失则跳过) → url(direct).
-// path 不存在不致命, 保证无种子仅靠 url 也能冷启动.
+// resolveProfile 取数顺序:
+//
+//	builtin
+//	无 url 且有 path: 每次读 path (编排真源; cache 只作热备, 避免本地改文件被旧 cache 盖掉)
+//	cache → path(缺失跳过) → url(direct)
+//
+// 有 url 时 path 仍只是种子: 不存在不致命, 保证无种子仅靠 url 也能冷启动.
 func resolveProfile(
 	ctx context.Context,
 	entry Entry,
@@ -95,6 +100,17 @@ func resolveProfile(
 		if err = verifyHash(content, entry.Hash); err != nil {
 			return nil, E.Cause(err, "builtin")
 		}
+		return content, nil
+	}
+	if entry.URL == "" && entry.Path != "" {
+		content, err := readPath(entry.Path)
+		if err != nil {
+			return nil, err
+		}
+		if err = verifyHash(content, entry.Hash); err != nil {
+			return nil, E.Cause(err, "path")
+		}
+		_ = store.Save(entry.Tag, content, "")
 		return content, nil
 	}
 	if content, _, err := store.Load(entry.Tag); err == nil {

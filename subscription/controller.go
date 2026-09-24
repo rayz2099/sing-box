@@ -270,8 +270,14 @@ func (c *Controller) ReloadMeta() error {
 }
 
 func (c *Controller) updateEntryLocked(entry *Entry) error {
-	if entry.Builtin != "" || entry.URL == "" {
+	if entry.Builtin != "" {
 		return nil
+	}
+	if entry.URL == "" {
+		if entry.Path == "" {
+			return nil
+		}
+		return c.updatePathLocked(entry)
 	}
 	if entry.Hash != "" {
 		c.logger.Info("skip auto update for pinned subscription ", entry.Tag)
@@ -313,6 +319,36 @@ func (c *Controller) updateEntryLocked(entry *Entry) error {
 		return nil
 	}
 	return c.rebuildLocked(result.content)
+}
+
+// updatePathLocked 无 url 时 path 是编排真源: 重读文件, 变了才 rebuild.
+// 这样 sc-cli 落盘后 `subscription update` 就能切到新 profile, 不必再打远端.
+func (c *Controller) updatePathLocked(entry *Entry) error {
+	content, err := readPath(entry.Path)
+	if err != nil {
+		return err
+	}
+	if err = verifyHash(content, entry.Hash); err != nil {
+		return E.Cause(err, "path")
+	}
+	if err = c.checkProfile(content); err != nil {
+		return E.Cause(err, "invalid profile")
+	}
+	oldContent, _, _ := c.cache.Load(entry.Tag)
+	changed := !bytes.Equal(oldContent, content)
+	err = c.cache.Save(entry.Tag, content, "")
+	if err != nil {
+		return err
+	}
+	if !changed {
+		c.logger.Info("subscription ", entry.Tag, ": path unchanged")
+		return nil
+	}
+	c.logger.Info("subscription ", entry.Tag, ": path updated")
+	if entry.Tag != c.activeTag {
+		return nil
+	}
+	return c.rebuildLocked(content)
 }
 
 func (c *Controller) downloadDialerLocked() (N.Dialer, error) {

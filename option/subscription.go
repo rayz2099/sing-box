@@ -14,7 +14,7 @@ type SubscriptionMetaOptions struct {
 }
 
 // SubscriptionEntryOptions 描述一份互斥的完整 profile 源.
-// builtin / url / path 至少一个: 内置 default、纯本地与远端刷新共用同一模型.
+// builtin / url / path 至少一个: 内置 default、纯本地 (path 无 url) 与远端刷新共用同一模型.
 type SubscriptionEntryOptions struct {
 	Tag     string `json:"tag"`
 	Builtin string `json:"builtin,omitempty"`
