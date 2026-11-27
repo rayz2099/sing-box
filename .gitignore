@@ -22,3 +22,4 @@ CLAUDE.md
 /.claude/
 /mitm-ca.crt
 /mitm-ca.key
+.cursor
