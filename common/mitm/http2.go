@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,11 +33,22 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	}
 	path := req.URL.RequestURI()
 	rawReq := cloneHeader(req.Header)
-	blocked, status := applyRequestFilters(s.filters, req)
-	if blocked {
-		writer.WriteHeader(status)
-		s.emit(start, newSessID(s.sid), true, req, &http.Response{StatusCode: status, Header: writer.Header()}, path, rawReq, nil, reqBodyCapture{}, nil)
+	filterRes := applyRequestFilters(s.filters, req, s.scheme)
+	if filterRes.shortCircuit {
+		for key, values := range filterRes.headers {
+			for _, value := range values {
+				writer.Header().Add(key, value)
+			}
+		}
+		writer.WriteHeader(filterRes.status)
+		if len(filterRes.body) > 0 {
+			_, _ = writer.Write(filterRes.body)
+		}
+		s.emitFull(start, newSessID(s.sid), true, req, &http.Response{StatusCode: filterRes.status, Header: writer.Header()}, path, rawReq, cloneHeader(writer.Header()), nil, 0, false, filterRes.body, int64(len(filterRes.body)), false)
 		return
+	}
+	if filterRes.stripAcceptEncoding {
+		req.Header.Del("Accept-Encoding")
 	}
 
 	reqCapture, err := prepareRequestBody(req, s.maxBodyBytes())
@@ -52,7 +64,12 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 		outReq.URL.Scheme = "https"
 	}
 	outReq.URL.Host = s.host
+	teHeader := outReq.Header.Get("Te")
 	stripHopHeaders(outReq.Header)
+	if strings.EqualFold(strings.TrimSpace(teHeader), "trailers") {
+		// 为什么: gRPC over HTTP/2 强依赖 TE: trailers 请求头，hop-by-hop 剥离不可误删。
+		outReq.Header.Set("Te", "trailers")
+	}
 
 	resp, err := s.roundTripH2OrH1(outReq, reqCapture.rewindable)
 	if err != nil {
@@ -62,8 +79,8 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	applyResponseFilters(s.filters, outReq, resp, s.scheme, s.maxBodyBytes())
 	rawResp := cloneHeader(resp.Header)
-	applyResponseFilters(s.filters, outReq, resp)
 	stripHopHeaders(resp.Header)
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -77,6 +94,11 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	s.emitFull(start, reqID, false, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
 
 	respBody, respSize, respTrunc := copyWithFlushAndTap(writer, resp.Body, s.maxBodyBytes())
+	for key, values := range resp.Trailer {
+		for _, value := range values {
+			writer.Header().Add(http.TrailerPrefix+key, value)
+		}
+	}
 	reqData, reqSize, reqTrunc = reqCapture.snapshot()
 	s.emitFull(start, reqID, true, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respBody, respSize, respTrunc)
 }

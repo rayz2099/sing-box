@@ -31,9 +31,6 @@ func (r *Router) mitmInterceptTCP(
 		engine.Intercept(ctx, conn, metadata, dialer, onClose)
 		return conn, true
 	}
-	if len(engine.Scopes()) == 0 {
-		return conn, false
-	}
 	if metadata.Domain != "" || metadata.Destination.Fqdn != "" {
 		return conn, false
 	}

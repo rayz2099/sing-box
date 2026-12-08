@@ -53,13 +53,17 @@ type MITMScope struct {
 
 // MITMFilter 是解密后 HTTP 上的声明式拦截器.
 type MITMFilter struct {
-	ID       string           `json:"id"`
-	Type     string           `json:"type"`
-	Priority int              `json:"priority,omitempty"`
-	When     MITMFilterWhen   `json:"when,omitempty"`
-	Request  *MITMHeaderPatch `json:"request,omitempty"`
-	Response *MITMHeaderPatch `json:"response,omitempty"`
-	Status   int              `json:"status,omitempty"`
+	ID              string           `json:"id"`
+	Type            string           `json:"type"`
+	Priority        int              `json:"priority,omitempty"`
+	When            MITMFilterWhen   `json:"when,omitempty"`
+	Request         *MITMHeaderPatch `json:"request,omitempty"`
+	Response        *MITMHeaderPatch `json:"response,omitempty"`
+	Status          int              `json:"status,omitempty"`
+	Target          string           `json:"target,omitempty"`
+	MockBody        string           `json:"mock_body,omitempty"`
+	BodyPattern     string           `json:"body_pattern,omitempty"`
+	BodyReplacement string           `json:"body_replacement,omitempty"`
 }
 
 // MITMFilterWhen 收窄 Filter. 全空表示命中所有已拦截 Session.
@@ -67,6 +71,7 @@ type MITMFilterWhen struct {
 	Host       []string `json:"host,omitempty"`
 	PathPrefix []string `json:"path_prefix,omitempty"`
 	Method     []string `json:"method,omitempty"`
+	URLRegex   string   `json:"url_regex,omitempty"`
 }
 
 // MITMHeaderPatch 描述 header 增删改. Type=header 时使用.
@@ -84,6 +89,7 @@ type MITMCaptureEvent struct {
 	Scheme                string              `json:"scheme,omitempty"`
 	ClientIP              string              `json:"client_ip,omitempty"`
 	ProcessName           string              `json:"process_name,omitempty"`
+	ProcessPath           string              `json:"process_path,omitempty"`
 	ProcessID             uint32              `json:"process_id,omitempty"`
 	ALPN                  string              `json:"alpn,omitempty"`
 	Method                string              `json:"method,omitempty"`
@@ -91,6 +97,7 @@ type MITMCaptureEvent struct {
 	Status                int                 `json:"status,omitempty"`
 	RequestHeaders        map[string][]string `json:"request_headers,omitempty"`
 	ResponseHeaders       map[string][]string `json:"response_headers,omitempty"`
+	ResponseTrailers      map[string][]string `json:"response_trailers,omitempty"`
 	RequestBody           []byte              `json:"request_body,omitempty"`
 	ResponseBody          []byte              `json:"response_body,omitempty"`
 	RequestBodySize       int64               `json:"request_body_size,omitempty"`

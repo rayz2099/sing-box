@@ -147,23 +147,35 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	upgrade := isH1WebSocket(req)
 	closeRequested := req.Close
 
-	blocked, status := applyRequestFilters(s.filters, req)
-	if blocked {
+	filterRes := applyRequestFilters(s.filters, req, s.scheme)
+	if filterRes.shortCircuit {
+		hdr := filterRes.headers
+		if hdr == nil {
+			hdr = make(http.Header)
+		}
+		var bodyReader io.ReadCloser = http.NoBody
+		if len(filterRes.body) > 0 {
+			bodyReader = io.NopCloser(bytes.NewReader(filterRes.body))
+		}
 		resp := &http.Response{
-			StatusCode: status,
-			Proto:      "HTTP/1.1",
-			ProtoMajor: 1,
-			ProtoMinor: 1,
-			Header:     make(http.Header),
-			Body:       http.NoBody,
-			Close:      closeRequested,
+			StatusCode:    filterRes.status,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        hdr,
+			Body:          bodyReader,
+			ContentLength: int64(len(filterRes.body)),
+			Close:         closeRequested,
 		}
 		if closeRequested {
 			resp.Header.Set("Connection", "close")
 		}
 		writeErr := resp.Write(s.cli)
-		s.emit(start, newSessID(s.sid), true, req, resp, path, rawReq, nil, reqBodyCapture{}, nil)
+		s.emitFull(start, newSessID(s.sid), true, req, resp, path, rawReq, cloneHeader(resp.Header), nil, 0, false, filterRes.body, int64(len(filterRes.body)), false)
 		return closeRequested || resp.Close, writeErr
+	}
+	if filterRes.stripAcceptEncoding {
+		req.Header.Del("Accept-Encoding")
 	}
 
 	reqCapture, err := prepareRequestBody(req, s.maxBodyBytes())
@@ -196,8 +208,8 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 		return false, E.Cause(err, "mitm read origin http1")
 	}
 	originClosed := resp.Close
+	applyResponseFilters(s.filters, req, resp, s.scheme, s.maxBodyBytes())
 	rawResp := cloneHeader(resp.Header)
-	applyResponseFilters(s.filters, req, resp)
 	if !upgrade {
 		// 保留 Transfer-Encoding，避免 resp.Write(s.cli) 写出未知长度的响应时破坏 chunked 帧格式。
 		stripProxyOnlyHopHeaders(resp.Header, false)
@@ -334,6 +346,9 @@ func (s *sess) emitFull(
 			event.ResponseHeaders = rawResp
 		} else {
 			event.ResponseHeaders = cloneHeader(resp.Header)
+		}
+		if complete && len(resp.Trailer) > 0 {
+			event.ResponseTrailers = cloneHeader(resp.Trailer)
 		}
 	}
 	s.engine.publish(event)

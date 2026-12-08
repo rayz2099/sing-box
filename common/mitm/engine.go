@@ -102,6 +102,37 @@ func (e *Engine) Start(stage adapter.StartStage) error {
 			return err
 		}
 	}
+	for _, filter := range e.options.Filters {
+		var reqPatch *adapter.MITMHeaderPatch
+		if filter.Request != nil {
+			reqPatch = &adapter.MITMHeaderPatch{Set: filter.Request.Set, Remove: filter.Request.Remove}
+		}
+		var respPatch *adapter.MITMHeaderPatch
+		if filter.Response != nil {
+			respPatch = &adapter.MITMHeaderPatch{Set: filter.Response.Set, Remove: filter.Response.Remove}
+		}
+		err := e.AddFilter(adapter.MITMFilter{
+			ID:       filter.ID,
+			Type:     filter.Type,
+			Priority: filter.Priority,
+			When: adapter.MITMFilterWhen{
+				Host:       filter.When.Host,
+				PathPrefix: filter.When.PathPrefix,
+				Method:     filter.When.Method,
+				URLRegex:   filter.When.URLRegex,
+			},
+			Request:         reqPatch,
+			Response:        respPatch,
+			Status:          filter.Status,
+			Target:          filter.Target,
+			MockBody:        filter.MockBody,
+			BodyPattern:     filter.BodyPattern,
+			BodyReplacement: filter.BodyReplacement,
+		})
+		if err != nil {
+			return err
+		}
+	}
 	if e.options.Enabled {
 		if err := e.SetEnabled(true); err != nil {
 			return err
@@ -129,6 +160,10 @@ func (e *Engine) SetEnabled(enabled bool) error {
 	if enabled {
 		if err := e.ca.ensure(); err != nil {
 			return err
+		}
+		// 为什么: Scopes 为空时会捕获全部流量，开启解密时主动激活进程查找以充实抓包来源树。
+		if router := service.FromContext[adapter.Router](e.ctx); router != nil {
+			router.EnsureFindProcess()
 		}
 	}
 	e.access.Lock()
@@ -230,8 +265,20 @@ func (e *Engine) AddFilter(filter adapter.MITMFilter) error {
 	if filter.ID == "" {
 		return E.New("mitm filter id is required")
 	}
+	if filter.When.URLRegex != "" {
+		if _, err := regexp.Compile(filter.When.URLRegex); err != nil {
+			return E.Cause(err, "invalid mitm filter url_regex")
+		}
+	}
 	switch filter.Type {
-	case "header", "block":
+	case "header", "block", "reject", "redirect", "mock":
+	case "body":
+		if filter.BodyPattern == "" {
+			return E.New("mitm body rewrite requires body_pattern")
+		}
+		if _, err := regexp.Compile(filter.BodyPattern); err != nil {
+			return E.Cause(err, "invalid mitm body_pattern")
+		}
 	default:
 		return E.New("unknown mitm filter type: ", filter.Type)
 	}
@@ -293,6 +340,10 @@ func (e *Engine) Match(metadata *adapter.InboundContext) bool {
 	e.access.Unlock()
 	if skipped {
 		return false
+	}
+	// 为什么: 未配置任何范围白名单时默认放行解密全部带 SNI/Fqdn 流量，降低抓包上手门槛；配置白名单后则收紧为白名单模式。
+	if len(scopes) == 0 {
+		return true
 	}
 	for _, scope := range scopes {
 		if matchScope(scope, host, *metadata) {
@@ -505,6 +556,7 @@ func fillOwner(event *adapter.MITMCaptureEvent, owner *adapter.ConnectionOwner) 
 	}
 	switch {
 	case owner.ProcessPath != "":
+		event.ProcessPath = owner.ProcessPath
 		event.ProcessName = filepath.Base(owner.ProcessPath)
 	case owner.AndroidPackageName != "":
 		event.ProcessName = owner.AndroidPackageName
