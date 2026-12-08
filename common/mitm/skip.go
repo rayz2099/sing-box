@@ -8,7 +8,7 @@ import (
 )
 
 // skipPair 是 Client Leg 失败后的粘性 Bypass 键.
-// 为什么: 本连接已发出 ServerHello, 不能再改成 Bypass; 后续同进程同 host 必须放行, 否则 curl 会一直 error 60.
+// 为什么: 本连接已发出 ServerHello, 不能再改成 Bypass; 后续同进程或同设备 IP 对同 host 必须放行, 否则会连续握手失败.
 type skipPair struct {
 	owner string
 	host  string
@@ -24,14 +24,25 @@ func skipOwner(owner *adapter.ConnectionOwner) string {
 	return owner.AndroidPackageName
 }
 
+func skipOwnerFromMeta(metadata adapter.InboundContext) string {
+	if name := skipOwner(metadata.ProcessInfo); name != "" {
+		return name
+	}
+	// 移动端经局域网接入时无 ProcessInfo，使用 ClientIP 隔离粘性跳过，避免连坐本机或其他设备。
+	if ip := clientIPString(metadata); ip != "" {
+		return "ip:" + ip
+	}
+	return ""
+}
+
 func skipHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 func (e *Engine) markSkip(metadata adapter.InboundContext) {
-	owner := skipOwner(metadata.ProcessInfo)
+	owner := skipOwnerFromMeta(metadata)
 	if owner == "" {
-		// 没有 ConnectionOwner 就标记会连坐所有进程, 宁可不粘.
+		// 既无进程信息也无来源 IP 就标记会连坐所有来源, 宁可不粘.
 		return
 	}
 	host := skipHost(leafHint(metadata))
@@ -46,11 +57,11 @@ func (e *Engine) markSkip(metadata adapter.InboundContext) {
 	e.skips[skipPair{owner: owner, host: host}] = struct{}{}
 }
 
-func (e *Engine) hasSkipLocked(owner *adapter.ConnectionOwner, host string) bool {
+func (e *Engine) hasSkipLocked(metadata adapter.InboundContext, host string) bool {
 	if len(e.skips) == 0 {
 		return false
 	}
-	name := skipOwner(owner)
+	name := skipOwnerFromMeta(metadata)
 	if name == "" {
 		return false
 	}

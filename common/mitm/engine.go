@@ -2,6 +2,7 @@ package mitm
 
 import (
 	"context"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -33,10 +34,11 @@ type Engine struct {
 	skips       map[skipPair]struct{}
 }
 
-// storedScope 把 process_name 正则编进 Scope, 避免热路径 Compile.
+// storedScope 把 process_name 正则与 client_ip 前缀预编译进 Scope, 避免热路径重复解析.
 type storedScope struct {
-	pub    adapter.MITMScope
-	nameRE []*regexp.Regexp
+	pub            adapter.MITMScope
+	nameRE         []*regexp.Regexp
+	clientPrefixes []netip.Prefix
 }
 
 func NewEngine(ctx context.Context, logger log.ContextLogger, options option.MITMOptions) (*Engine, error) {
@@ -49,6 +51,9 @@ func NewEngine(ctx context.Context, logger log.ContextLogger, options option.MIT
 		logger:  logger,
 		options: options,
 		ca:      ca,
+	}
+	if options.DisablePersist {
+		return engine, nil
 	}
 	// 为什么: Router.New 早于 Engine.Start, 进程 Scope 必须在 NewEngine 就能被 NeedFindProcess 看见.
 	path, pathErr := engine.stateFile()
@@ -73,8 +78,10 @@ func (e *Engine) Start(stage adapter.StartStage) error {
 	if err := e.ca.ensure(); err != nil {
 		return err
 	}
-	if _, err := e.stateFile(); err != nil {
-		return err
+	if !e.options.DisablePersist {
+		if _, err := e.stateFile(); err != nil {
+			return err
+		}
 	}
 	// 为什么: sidecar 是跨 rebuild 的真源; 模板种子只在 sidecar 不存在时用一次, 订阅更新不得覆盖.
 	e.skipPersist = true
@@ -89,6 +96,7 @@ func (e *Engine) Start(stage adapter.StartStage) error {
 			DomainSuffix: scope.DomainSuffix,
 			ProcessName:  scope.ProcessName,
 			ProcessID:    scope.ProcessID,
+			ClientIP:     scope.ClientIP,
 		})
 		if err != nil {
 			return err
@@ -147,7 +155,7 @@ func (e *Engine) AddScope(scope adapter.MITMScope) error {
 	if scope.ID == "" {
 		return E.New("mitm scope id is required")
 	}
-	if len(scope.Domain) == 0 && len(scope.DomainSuffix) == 0 && len(scope.ProcessName) == 0 && len(scope.ProcessID) == 0 {
+	if len(scope.Domain) == 0 && len(scope.DomainSuffix) == 0 && len(scope.ProcessName) == 0 && len(scope.ProcessID) == 0 && len(scope.ClientIP) == 0 {
 		return E.New("mitm scope matcher is required")
 	}
 	if err := rejectGlobalWildcard(scope.Domain, scope.DomainSuffix); err != nil {
@@ -157,6 +165,10 @@ func (e *Engine) AddScope(scope adapter.MITMScope) error {
 		return err
 	}
 	nameRE, err := compileProcessNameRE(scope.ProcessName)
+	if err != nil {
+		return err
+	}
+	clientPrefixes, err := parseClientIPs(scope.ClientIP)
 	if err != nil {
 		return err
 	}
@@ -175,8 +187,9 @@ func (e *Engine) AddScope(scope adapter.MITMScope) error {
 	}
 	prev := e.scopes
 	e.scopes = append(append([]storedScope{}, e.scopes...), storedScope{
-		pub:    scope,
-		nameRE: nameRE,
+		pub:            scope,
+		nameRE:         nameRE,
+		clientPrefixes: clientPrefixes,
 	})
 	if err := e.writeLocked(); err != nil {
 		e.scopes = prev
@@ -270,19 +283,19 @@ func (e *Engine) Match(metadata *adapter.InboundContext) bool {
 	if host == "" {
 		host = metadata.Destination.Fqdn
 	}
-	// 无 SNI/Fqdn 不能签 leaf, 进程 Scope 也不能按 IP 乱拆.
+	// 无 SNI/Fqdn 不能签 leaf, 进程与客户端 IP Scope 也不能按目标 IP 乱拆.
 	if host == "" {
 		return false
 	}
 	e.access.Lock()
-	skipped := e.hasSkipLocked(metadata.ProcessInfo, host)
+	skipped := e.hasSkipLocked(*metadata, host)
 	scopes := e.scopes
 	e.access.Unlock()
 	if skipped {
 		return false
 	}
 	for _, scope := range scopes {
-		if matchScope(scope, host, metadata.ProcessInfo) {
+		if matchScope(scope, host, *metadata) {
 			return true
 		}
 	}
@@ -312,8 +325,55 @@ func (e *Engine) NeedFindProcess() bool {
 	return false
 }
 
-func matchScope(scope storedScope, host string, owner *adapter.ConnectionOwner) bool {
-	return matchDomain(scope.pub, host) && matchProcess(scope, owner)
+func matchScope(scope storedScope, host string, metadata adapter.InboundContext) bool {
+	return matchDomain(scope.pub, host) && matchProcess(scope, metadata.ProcessInfo) && matchClientIP(scope.clientPrefixes, metadata.Source.Addr)
+}
+
+func matchClientIP(prefixes []netip.Prefix, src netip.Addr) bool {
+	if len(prefixes) == 0 {
+		return true
+	}
+	if !src.IsValid() {
+		return false
+	}
+	addr := src.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseClientIPs(items []string) ([]netip.Prefix, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(items))
+	for i, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, E.New("mitm scope client_ip[", i, "] is empty")
+		}
+		if strings.Contains(trimmed, "/") {
+			prefix, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return nil, E.Cause(err, "mitm scope client_ip[", i, "]")
+			}
+			if prefix.Bits() == 0 {
+				return nil, E.New("mitm scope client_ip[", i, "] global wildcard is forbidden")
+			}
+			out = append(out, netip.PrefixFrom(prefix.Masked().Addr().Unmap(), prefix.Bits()))
+			continue
+		}
+		addr, err := netip.ParseAddr(trimmed)
+		if err != nil {
+			return nil, E.Cause(err, "mitm scope client_ip[", i, "]")
+		}
+		unmapped := addr.Unmap()
+		out = append(out, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+	}
+	return out, nil
 }
 
 func matchDomain(scope adapter.MITMScope, host string) bool {
@@ -511,5 +571,15 @@ func (e *Engine) PublishBypass(ctx context.Context, metadata adapter.InboundCont
 
 func captureEvent(metadata adapter.InboundContext, event adapter.MITMCaptureEvent) adapter.MITMCaptureEvent {
 	fillOwner(&event, metadata.ProcessInfo)
+	if event.ClientIP == "" {
+		event.ClientIP = clientIPString(metadata)
+	}
 	return event
+}
+
+func clientIPString(metadata adapter.InboundContext) string {
+	if !metadata.Source.Addr.IsValid() {
+		return ""
+	}
+	return metadata.Source.Addr.Unmap().String()
 }

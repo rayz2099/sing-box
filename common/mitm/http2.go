@@ -1,12 +1,20 @@
 package mitm
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	E "github.com/sagernet/sing/common/exceptions"
 	"golang.org/x/net/http2"
 )
+
+const streamCopyChunkSize = 16 * 1024
 
 func (s *sess) serveH2() error {
 	server := &http2.Server{}
@@ -18,6 +26,7 @@ func (s *sess) serveH2() error {
 }
 
 func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
+	start := time.Now()
 	if req.Host == "" {
 		req.Host = s.host
 	}
@@ -26,18 +35,17 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	blocked, status := applyRequestFilters(s.filters, req)
 	if blocked {
 		writer.WriteHeader(status)
-		s.emit(req, &http.Response{StatusCode: status, Header: writer.Header()}, path, rawReq, nil)
+		s.emit(start, newSessID(s.sid), true, req, &http.Response{StatusCode: status, Header: writer.Header()}, path, rawReq, nil, reqBodyCapture{}, nil)
 		return
 	}
-	if err := rewindableBody(req); err != nil {
+
+	reqCapture, err := prepareRequestBody(req, s.maxBodyBytes())
+	if err != nil {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
-		s.engine.publish(s.event(adapter.MITMCaptureEvent{
-			Method:  req.Method,
-			Path:    path,
-			Warning: err.Error(),
-		}))
+		s.publishH2Warning(start, req.Method, path, rawReq, err)
 		return
 	}
+
 	outReq := req.Clone(s.ctx)
 	outReq.RequestURI = ""
 	if outReq.URL.Scheme == "" {
@@ -45,17 +53,15 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	}
 	outReq.URL.Host = s.host
 	stripHopHeaders(outReq.Header)
-	resp, err := s.roundTripH2(outReq)
+
+	resp, err := s.roundTripH2OrH1(outReq, reqCapture.rewindable)
 	if err != nil {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
-		s.engine.publish(s.event(adapter.MITMCaptureEvent{
-			Method:  req.Method,
-			Path:    path,
-			Warning: err.Error(),
-		}))
+		s.publishH2Warning(start, req.Method, path, rawReq, err)
 		return
 	}
 	defer resp.Body.Close()
+
 	rawResp := cloneHeader(resp.Header)
 	applyResponseFilters(s.filters, outReq, resp)
 	stripHopHeaders(resp.Header)
@@ -65,31 +71,110 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 		}
 	}
 	writer.WriteHeader(resp.StatusCode)
-	s.emit(outReq, resp, path, rawReq, rawResp)
-	_ = drainCopy(writer, resp.Body)
+
+	reqID := newSessID(s.sid)
+	reqData, reqSize, reqTrunc := reqCapture.snapshot()
+	s.emitFull(start, reqID, false, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
+
+	respBody, respSize, respTrunc := copyWithFlushAndTap(writer, resp.Body, s.maxBodyBytes())
+	reqData, reqSize, reqTrunc = reqCapture.snapshot()
+	s.emitFull(start, reqID, true, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respBody, respSize, respTrunc)
 }
 
-func (s *sess) roundTripH2(req *http.Request) (*http.Response, error) {
-	cc, err := s.h2Client()
+func (s *sess) publishH2Warning(start time.Time, method, path string, rawReq map[string][]string, err error) {
+	now := time.Now()
+	durationMs := now.Sub(start).Milliseconds()
+	if durationMs < 0 {
+		durationMs = 0
+	}
+	s.engine.publish(s.event(adapter.MITMCaptureEvent{
+		Method:         method,
+		Path:           path,
+		RequestHeaders: rawReq,
+		DurationMs:     durationMs,
+		Timestamp:      now.UnixMilli(),
+		Warning:        err.Error(),
+	}))
+}
+
+func copyWithFlushAndTap(writer http.ResponseWriter, body io.Reader, limit int) ([]byte, int64, bool) {
+	flusher, canFlush := writer.(http.Flusher)
+	if canFlush {
+		// 先把状态码与响应头立刻推给下游，避免 SSE 首包卡在帧缓冲中。
+		flusher.Flush()
+	}
+
+	var (
+		sampleBuf bytes.Buffer
+		total     int64
+		truncated bool
+	)
+	chunk := make([]byte, streamCopyChunkSize)
+	for {
+		n, readErr := body.Read(chunk)
+		if n > 0 {
+			data := chunk[:n]
+			total += int64(n)
+			if limit > 0 {
+				remain := limit - sampleBuf.Len()
+				if remain > 0 {
+					if len(data) <= remain {
+						_, _ = sampleBuf.Write(data)
+					} else {
+						_, _ = sampleBuf.Write(data[:remain])
+						truncated = true
+					}
+				} else {
+					truncated = true
+				}
+			}
+			if _, writeErr := writer.Write(data); writeErr != nil {
+				break
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return append([]byte(nil), sampleBuf.Bytes()...), total, truncated
+}
+
+func (s *sess) roundTripH2OrH1(req *http.Request, rewindable bool) (*http.Response, error) {
+	h2cc, h1Tr, err := s.originHTTPClients()
 	if err != nil {
 		return nil, err
+	}
+	if h1Tr != nil {
+		return h1Tr.RoundTrip(req)
 	}
 	if err = resetBody(req); err != nil {
 		return nil, err
 	}
-	resp, err := cc.RoundTrip(req)
+	resp, err := h2cc.RoundTrip(req)
 	if err == nil {
 		return resp, nil
 	}
-	s.retireH2(cc)
-	cc, err = s.h2Client()
+	s.retireH2(h2cc)
+	if !rewindable {
+		return nil, err
+	}
+	h2cc, h1Tr, err = s.originHTTPClients()
 	if err != nil {
 		return nil, err
+	}
+	if h1Tr != nil {
+		if err = resetBody(req); err != nil {
+			return nil, err
+		}
+		return h1Tr.RoundTrip(req)
 	}
 	if err = resetBody(req); err != nil {
 		return nil, err
 	}
-	return cc.RoundTrip(req)
+	return h2cc.RoundTrip(req)
 }
 
 // retireH2 只关自己拿到的那条 Origin.
@@ -109,35 +194,81 @@ func (s *sess) retireH2(dead *http2.ClientConn) {
 	s.origR = nil
 }
 
-func (s *sess) h2Client() (*http2.ClientConn, error) {
+// originHTTPClients 协商上游 ALPN：若源站支持 h2 则复用 HTTP/2 连接，
+// 若源站仅支持 http/1.1 则自动降级为 HTTP/1.1 Transport，消除 h2 客户端访问 HTTP/1.1 源站失败问题。
+func (s *sess) originHTTPClients() (*http2.ClientConn, *http.Transport, error) {
 	s.origMu.Lock()
-	defer s.origMu.Unlock()
 	if s.h2cc != nil {
-		return s.h2cc, nil
+		cc := s.h2cc
+		s.origMu.Unlock()
+		return cc, nil, nil
 	}
-	next := []string{nextH2}
+	if s.h1Tr != nil {
+		tr := s.h1Tr
+		s.origMu.Unlock()
+		return nil, tr, nil
+	}
+	s.origMu.Unlock()
+
 	orig, err := s.engine.hsOrigin(
 		s.ctx,
 		s.dialer,
 		s.meta,
 		s.host,
-		next,
+		[]string{nextH2, nextH1},
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
 	neg := orig.ConnectionState().NegotiatedProtocol
-	if neg != "" && neg != nextH2 {
-		_ = orig.Close()
-		return nil, E.New("mitm origin alpn is not h2")
+	if neg == nextH2 {
+		transport := &http2.Transport{}
+		client, err := transport.NewClientConn(orig)
+		if err != nil {
+			_ = orig.Close()
+			return nil, nil, E.Cause(err, "mitm origin h2")
+		}
+		s.origMu.Lock()
+		if s.h2cc != nil || s.h1Tr != nil {
+			existingH2 := s.h2cc
+			existingH1 := s.h1Tr
+			s.origMu.Unlock()
+			_ = client.Close()
+			_ = orig.Close()
+			return existingH2, existingH1, nil
+		}
+		s.orig = orig
+		s.h2cc = client
+		s.origMu.Unlock()
+		return client, nil, nil
 	}
-	transport := &http2.Transport{}
-	client, err := transport.NewClientConn(orig)
-	if err != nil {
-		_ = orig.Close()
-		return nil, E.Cause(err, "mitm origin h2")
+
+	var firstMu sync.Mutex
+	var firstConn net.Conn = orig
+	tr := &http.Transport{
+		MaxIdleConnsPerHost: 4,
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			firstMu.Lock()
+			c := firstConn
+			firstConn = nil
+			firstMu.Unlock()
+			if c != nil {
+				return c, nil
+			}
+			return s.engine.hsOrigin(ctx, s.dialer, s.meta, s.host, []string{nextH1})
+		},
 	}
-	s.orig = orig
-	s.h2cc = client
-	return client, nil
+
+	s.origMu.Lock()
+	if s.h2cc != nil || s.h1Tr != nil {
+		existingH2 := s.h2cc
+		existingH1 := s.h1Tr
+		s.origMu.Unlock()
+		_ = orig.Close()
+		return existingH2, existingH1, nil
+	}
+	s.h1Tr = tr
+	s.origMu.Unlock()
+	return nil, tr, nil
 }

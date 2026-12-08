@@ -54,7 +54,7 @@ func (r *Router) mitmInterceptTCP(
 }
 
 func mitmTCPCandidate(protocol string) bool {
-	return protocol == "" || protocol == C.ProtocolTLS
+	return protocol == "" || protocol == C.ProtocolTLS || protocol == C.ProtocolHTTP
 }
 
 // mitmBypassQUIC 在 sniff 出 QUIC 且 Match 命中时只告警并推 Capture.

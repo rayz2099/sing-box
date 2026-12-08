@@ -7,10 +7,13 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/buf"
 	sbufio "github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -36,24 +39,41 @@ func (c *bufConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// sess 绑住一次拦截的两段 TLS.
+type peekedConn interface {
+	net.Conn
+	PeekedClientHello() *tls.ClientHelloInfo
+}
+
+type peekedHelloConn struct {
+	net.Conn
+	hello *tls.ClientHelloInfo
+}
+
+func (c *peekedHelloConn) PeekedClientHello() *tls.ClientHelloInfo {
+	return c.hello
+}
+
+// sess 绑住一次拦截的两段连接 (HTTPS 双段 TLS 或 HTTP 明文 TCP).
 // 为什么: Filter/Capture 只活在两段之间, Origin 必须按需建, 否则 block 也会打真站.
 type sess struct {
-	ctx     context.Context
-	engine  *Engine
-	meta    adapter.InboundContext
-	dialer  N.Dialer
-	filters []adapter.MITMFilter
-	sid     string
-	host    string
-	alpns   []string
-	neg     string
-	cli     net.Conn
-	cliR    *bufio.Reader
-	orig    net.Conn
-	origR   *bufio.Reader
-	h2cc    *http2.ClientConn
-	origMu  sync.Mutex
+	ctx       context.Context
+	engine    *Engine
+	meta      adapter.InboundContext
+	dialer    N.Dialer
+	filters   []adapter.MITMFilter
+	sid       string
+	host      string
+	scheme    string
+	plainHTTP bool
+	alpns     []string
+	neg       string
+	cli       net.Conn
+	cliR      *bufio.Reader
+	orig      net.Conn
+	origR     *bufio.Reader
+	h2cc      *http2.ClientConn
+	h1Tr      *http.Transport
+	origMu    sync.Mutex
 }
 
 func (e *Engine) Intercept(
@@ -63,6 +83,28 @@ func (e *Engine) Intercept(
 	dialer N.Dialer,
 	onClose N.CloseHandlerFunc,
 ) {
+	if metadata.Protocol == C.ProtocolHTTP {
+		host := leafHint(metadata)
+		s := &sess{
+			ctx:       ctx,
+			engine:    e,
+			meta:      metadata,
+			dialer:    dialer,
+			filters:   sortedFilters(e.snapshotFilters()),
+			sid:       newSessID(host),
+			host:      host,
+			scheme:    "http",
+			plainHTTP: true,
+			cli:       conn,
+		}
+		e.logger.InfoContext(ctx, "mitm intercept http host=", host, " client=", clientIPString(metadata))
+		err := s.serveH1(bufio.NewReader(conn))
+		s.closeOrig()
+		_ = conn.Close()
+		s.finishOnClose(err, onClose)
+		return
+	}
+
 	hello, conn, err := PeekClientHello(ctx, conn)
 	if hello != nil && !allowInterceptALPN(hello.SupportedProtos) {
 		e.bypass(ctx, conn, metadata, dialer, onClose, "non-http alpn")
@@ -77,10 +119,12 @@ func (e *Engine) Intercept(
 		// Client Leg 验签失败必须进 ERROR: tun 的 err.log 只收 warn/error, 只推 WS 会让本机看起来像「没 MITM」.
 		e.logHsFail(ctx, metadata, err)
 		e.markSkip(metadata)
-		e.logger.WarnContext(ctx, "mitm client handshake failed, later Bypass host=", leafHint(metadata), " process=", skipOwner(metadata.ProcessInfo))
+		e.logger.WarnContext(ctx, "mitm client handshake failed, later Bypass host=", leafHint(metadata), " process=", skipOwnerFromMeta(metadata))
 		e.publish(captureEvent(metadata, adapter.MITMCaptureEvent{
-			Host:    leafHint(metadata),
-			Warning: err.Error(),
+			Host:      leafHint(metadata),
+			Scheme:    "https",
+			Timestamp: time.Now().UnixMilli(),
+			Warning:   err.Error(),
 		}))
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -94,6 +138,7 @@ func (e *Engine) Intercept(
 		filters: sortedFilters(e.snapshotFilters()),
 		sid:     newSessID(host),
 		host:    host,
+		scheme:  "https",
 		alpns:   httpALPNs(hello.SupportedProtos),
 		neg:     cli.ConnectionState().NegotiatedProtocol,
 		cli:     cli,
@@ -103,10 +148,15 @@ func (e *Engine) Intercept(
 	err = s.serve()
 	s.closeOrig()
 	_ = cli.Close()
+	s.finishOnClose(err, onClose)
+}
+
+func (s *sess) finishOnClose(err error, onClose N.CloseHandlerFunc) {
 	if err != nil && !isNormalClose(err) {
-		e.logger.ErrorContext(ctx, "mitm intercept: ", err)
-		e.publish(s.event(adapter.MITMCaptureEvent{
-			Warning: err.Error(),
+		s.engine.logger.ErrorContext(s.ctx, "mitm intercept: ", err)
+		s.engine.publish(s.event(adapter.MITMCaptureEvent{
+			Timestamp: time.Now().UnixMilli(),
+			Warning:   err.Error(),
 		}))
 	} else {
 		err = nil
@@ -221,6 +271,15 @@ func (s *sess) ensureOrig(want string) (net.Conn, error) {
 	if s.orig != nil {
 		return s.orig, nil
 	}
+	if s.plainHTTP {
+		raw, err := s.dialer.DialContext(s.ctx, N.NetworkTCP, s.meta.Destination)
+		if err != nil {
+			return nil, E.Cause(err, "mitm plain origin dial")
+		}
+		s.orig = raw
+		s.origR = bufio.NewReader(raw)
+		return raw, nil
+	}
 	next := s.alpns
 	if want != "" {
 		next = []string{want}
@@ -253,16 +312,24 @@ func (s *sess) ensureOrig(want string) (net.Conn, error) {
 
 func (s *sess) closeOrig() {
 	s.origMu.Lock()
-	defer s.origMu.Unlock()
-	if s.h2cc != nil {
-		_ = s.h2cc.Close()
-		s.h2cc = nil
-	}
-	if s.orig != nil {
-		_ = s.orig.Close()
-		s.orig = nil
-	}
+	h2cc := s.h2cc
+	h1Tr := s.h1Tr
+	orig := s.orig
+	s.h2cc = nil
+	s.h1Tr = nil
+	s.orig = nil
 	s.origR = nil
+	s.origMu.Unlock()
+
+	if h2cc != nil {
+		_ = h2cc.Close()
+	}
+	if h1Tr != nil {
+		h1Tr.CloseIdleConnections()
+	}
+	if orig != nil {
+		_ = orig.Close()
+	}
 }
 
 func (e *Engine) logHsFail(
@@ -292,7 +359,7 @@ func (e *Engine) logSess(
 		e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " process=", metadata.ProcessInfo.ProcessPath)
 		return
 	}
-	e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg)
+	e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " client=", clientIPString(metadata))
 }
 
 func leafName(sni string, fqdn string) (string, error) {
@@ -334,8 +401,11 @@ func allowInterceptALPN(protos []string) bool {
 var errPeekHello = E.New("mitm peek client hello")
 
 // PeekClientHello 读 ClientHello 并把字节塞回 CachedConn.
-// 为什么: 关 sniff 时 Router 要自己拿 SNI 再 Match, 丢掉前缀会把后续转发打坏.
+// 为什么: 关 sniff 时 Router 要自己拿 SNI 再 Match, 缓存结果避免 Intercept 阶段二次套壳 Peek.
 func PeekClientHello(ctx context.Context, conn net.Conn) (*tls.ClientHelloInfo, net.Conn, error) {
+	if pc, ok := conn.(peekedConn); ok && pc.PeekedClientHello() != nil {
+		return pc.PeekedClientHello(), conn, nil
+	}
 	var cache bytes.Buffer
 	reader := io.TeeReader(conn, &cache)
 	var hello *tls.ClientHelloInfo
@@ -354,7 +424,7 @@ func PeekClientHello(ctx context.Context, conn net.Conn) (*tls.ClientHelloInfo, 
 	if hello == nil {
 		return nil, replay, err
 	}
-	return hello, replay, nil
+	return hello, &peekedHelloConn{Conn: replay, hello: hello}, nil
 }
 
 func (e *Engine) bypass(
@@ -409,12 +479,25 @@ func isNormalClose(err error) bool {
 	return err == nil || E.IsClosedOrCanceled(err) || E.IsClosed(err) || err == io.EOF
 }
 
+func (s *sess) maxBodyBytes() int {
+	if s.engine != nil && s.engine.options.MaxBodyBytes > 0 {
+		return s.engine.options.MaxBodyBytes
+	}
+	return defaultMaxBodyBytes
+}
+
 func (s *sess) event(event adapter.MITMCaptureEvent) adapter.MITMCaptureEvent {
 	if event.SessionID == "" {
 		event.SessionID = s.sid
 	}
 	if event.Host == "" {
 		event.Host = s.host
+	}
+	if event.Scheme == "" {
+		event.Scheme = s.scheme
+	}
+	if event.ClientIP == "" {
+		event.ClientIP = clientIPString(s.meta)
 	}
 	if event.ALPN == "" {
 		event.ALPN = s.neg

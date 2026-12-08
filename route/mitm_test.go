@@ -13,8 +13,8 @@ func TestMITMTCPCandidate(t *testing.T) {
 	if !mitmTCPCandidate(C.ProtocolTLS) {
 		t.Fatal("tls must intercept")
 	}
-	if mitmTCPCandidate(C.ProtocolHTTP) {
-		t.Fatal("plaintext http must not intercept")
+	if !mitmTCPCandidate(C.ProtocolHTTP) {
+		t.Fatal("plaintext http must intercept")
 	}
 	if mitmTCPCandidate(C.ProtocolQUIC) {
 		t.Fatal("quic is udp bypass")

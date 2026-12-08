@@ -41,13 +41,14 @@ type MITMEngine interface {
 	SubscribeCapture() (<-chan MITMCaptureEvent, func())
 }
 
-// MITMScope 是运行时白名单. 域名和进程都空则非法 (会变成拦一切).
+// MITMScope 是运行时白名单. 域名、进程与客户端 IP 都空则非法 (会变成拦一切).
 type MITMScope struct {
 	ID           string   `json:"id"`
 	Domain       []string `json:"domain,omitempty"`
 	DomainSuffix []string `json:"domain_suffix,omitempty"`
 	ProcessName  []string `json:"process_name,omitempty"` // 对 basename 的正则, 未锚定
 	ProcessID    []uint32 `json:"process_id,omitempty"`
+	ClientIP     []string `json:"client_ip,omitempty"` // 单 IP 或 CIDR
 }
 
 // MITMFilter 是解密后 HTTP 上的声明式拦截器.
@@ -76,15 +77,27 @@ type MITMHeaderPatch struct {
 
 // MITMCaptureEvent 是一条明文 HTTP 交换的可见切片. 不落盘.
 type MITMCaptureEvent struct {
-	SessionID       string              `json:"session_id"`
-	Host            string              `json:"host"`
-	ProcessName     string              `json:"process_name,omitempty"`
-	ProcessID       uint32              `json:"process_id,omitempty"`
-	ALPN            string              `json:"alpn,omitempty"`
-	Method          string              `json:"method,omitempty"`
-	Path            string              `json:"path,omitempty"`
-	Status          int                 `json:"status,omitempty"`
-	RequestHeaders  map[string][]string `json:"request_headers,omitempty"`
-	ResponseHeaders map[string][]string `json:"response_headers,omitempty"`
-	Warning         string              `json:"warning,omitempty"`
+	SessionID             string              `json:"session_id"`
+	RequestID             string              `json:"request_id,omitempty"`
+	Complete              bool                `json:"complete,omitempty"`
+	Host                  string              `json:"host"`
+	Scheme                string              `json:"scheme,omitempty"`
+	ClientIP              string              `json:"client_ip,omitempty"`
+	ProcessName           string              `json:"process_name,omitempty"`
+	ProcessID             uint32              `json:"process_id,omitempty"`
+	ALPN                  string              `json:"alpn,omitempty"`
+	Method                string              `json:"method,omitempty"`
+	Path                  string              `json:"path,omitempty"`
+	Status                int                 `json:"status,omitempty"`
+	RequestHeaders        map[string][]string `json:"request_headers,omitempty"`
+	ResponseHeaders       map[string][]string `json:"response_headers,omitempty"`
+	RequestBody           []byte              `json:"request_body,omitempty"`
+	ResponseBody          []byte              `json:"response_body,omitempty"`
+	RequestBodySize       int64               `json:"request_body_size,omitempty"`
+	ResponseBodySize      int64               `json:"response_body_size,omitempty"`
+	RequestBodyTruncated  bool                `json:"request_body_truncated,omitempty"`
+	ResponseBodyTruncated bool                `json:"response_body_truncated,omitempty"`
+	DurationMs            int64               `json:"duration_ms,omitempty"`
+	Timestamp             int64               `json:"timestamp,omitempty"`
+	Warning               string              `json:"warning,omitempty"`
 }

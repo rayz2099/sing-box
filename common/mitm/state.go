@@ -33,13 +33,16 @@ func (e *Engine) stateFile() (string, error) {
 }
 
 func (e *Engine) persistNow() error {
+	if e.options.DisablePersist {
+		return nil
+	}
 	e.access.Lock()
 	defer e.access.Unlock()
 	return e.writeLocked()
 }
 
 func (e *Engine) writeLocked() error {
-	if e.skipPersist {
+	if e.skipPersist || e.options.DisablePersist {
 		return nil
 	}
 	path, err := e.stateFile()
