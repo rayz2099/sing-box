@@ -531,6 +531,14 @@ func (e *Engine) SubscribeCapture() (<-chan adapter.MITMCaptureEvent, func()) {
 	return ch, cancel
 }
 
+// publishCaptured 仅在 MITM 启用时向抓包订阅者发布请求事件，防止关闭 MITM 后已有 HTTP/2 / Keep-Alive 长连接继续写入抓包。
+func (e *Engine) publishCaptured(event adapter.MITMCaptureEvent) {
+	if !e.enabled.Load() {
+		return
+	}
+	e.publish(event)
+}
+
 func (e *Engine) publish(event adapter.MITMCaptureEvent) {
 	// 为什么: cancel/Close 会 close(ch), 拷贝后再 send 会和 close 竞态 panic.
 	e.access.Lock()
@@ -544,6 +552,9 @@ func (e *Engine) publish(event adapter.MITMCaptureEvent) {
 }
 
 func (e *Engine) snapshotFilters() []adapter.MITMFilter {
+	if !e.enabled.Load() {
+		return nil
+	}
 	e.access.Lock()
 	defer e.access.Unlock()
 	out := append([]adapter.MITMFilter{}, e.filters...)

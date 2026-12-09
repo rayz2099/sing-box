@@ -109,7 +109,7 @@ func (s *sess) publishH2Warning(start time.Time, method, path string, rawReq map
 	if durationMs < 0 {
 		durationMs = 0
 	}
-	s.engine.publish(s.event(adapter.MITMCaptureEvent{
+	s.engine.publishCaptured(s.event(adapter.MITMCaptureEvent{
 		Method:         method,
 		Path:           path,
 		RequestHeaders: rawReq,

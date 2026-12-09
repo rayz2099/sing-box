@@ -351,7 +351,7 @@ func (s *sess) emitFull(
 			event.ResponseTrailers = cloneHeader(resp.Trailer)
 		}
 	}
-	s.engine.publish(event)
+	s.engine.publishCaptured(event)
 }
 
 func isH1WebSocket(req *http.Request) bool {

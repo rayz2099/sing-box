@@ -120,7 +120,7 @@ func (e *Engine) Intercept(
 		e.logHsFail(ctx, metadata, err)
 		e.markSkip(metadata)
 		e.logger.WarnContext(ctx, "mitm client handshake failed, later Bypass host=", leafHint(metadata), " process=", skipOwnerFromMeta(metadata))
-		e.publish(captureEvent(metadata, adapter.MITMCaptureEvent{
+		e.publishCaptured(captureEvent(metadata, adapter.MITMCaptureEvent{
 			Host:      leafHint(metadata),
 			Scheme:    "https",
 			Timestamp: time.Now().UnixMilli(),
@@ -154,7 +154,7 @@ func (e *Engine) Intercept(
 func (s *sess) finishOnClose(err error, onClose N.CloseHandlerFunc) {
 	if err != nil && !isNormalClose(err) {
 		s.engine.logger.ErrorContext(s.ctx, "mitm intercept: ", err)
-		s.engine.publish(s.event(adapter.MITMCaptureEvent{
+		s.engine.publishCaptured(s.event(adapter.MITMCaptureEvent{
 			Timestamp: time.Now().UnixMilli(),
 			Warning:   err.Error(),
 		}))

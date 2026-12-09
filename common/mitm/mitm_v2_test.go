@@ -565,3 +565,35 @@ func TestHTTP2GRPCTrailersPreserved(t *testing.T) {
 		}
 	}
 }
+
+func TestDisableStopsCaptureAndFiltersImmediately(t *testing.T) {
+	t.Parallel()
+
+	engine := newTestEngine(t)
+	require.NoError(t, engine.SetEnabled(true))
+	require.NoError(t, engine.AddFilter(adapter.MITMFilter{
+		ID:       "mock-1",
+		Type:     "mock",
+		MockBody: "ok",
+	}))
+
+	events, cancel := engine.SubscribeCapture()
+	defer cancel()
+
+	require.NotEmpty(t, engine.snapshotFilters())
+	require.NoError(t, engine.SetEnabled(false))
+	require.Empty(t, engine.snapshotFilters())
+
+	engine.publishCaptured(adapter.MITMCaptureEvent{
+		SessionID: "s-1",
+		Host:      "example.com",
+		Method:    "GET",
+		Path:      "/",
+	})
+
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected capture event while MITM disabled: %+v", ev)
+	default:
+	}
+}
