@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	sbufio "github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -222,6 +221,17 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	}
 
 	reqID := newSessID(s.sid)
+	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
+		writeErr := resp.Write(s.cli)
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if writeErr != nil {
+			return false, writeErr
+		}
+		return true, s.relayWebSocket(start, reqID, req, resp, path, rawReq, rawResp, orig)
+	}
+
 	reqData, reqSize, reqTrunc := reqCapture.snapshot()
 	// 响应头到达时即推送一条事件，确保流式响应或未读完响应体的客户端也能即时看见请求。
 	s.emitFull(start, reqID, false, req, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
@@ -238,17 +248,14 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 
 	reqData, reqSize, reqTrunc = reqCapture.snapshot()
 	respData, respSize, respTrunc := respTap.snapshot()
-	s.emitFull(start, reqID, true, req, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respData, respSize, respTrunc)
+	if upgrade {
+		s.emitWebSocketRejected(start, reqID, req, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respData, respSize, respTrunc)
+	} else {
+		s.emitFull(start, reqID, true, req, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respData, respSize, respTrunc)
+	}
 
 	if writeErr != nil {
 		return false, writeErr
-	}
-	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
-		cliR := s.cliR
-		if cliR == nil {
-			cliR = bufio.NewReader(s.cli)
-		}
-		return true, sbufio.CopyConn(s.ctx, &bufConn{Conn: s.cli, r: cliR}, &bufConn{Conn: orig, r: s.origR})
 	}
 	if originClosed || closeRequested {
 		s.closeOrig()
@@ -328,6 +335,7 @@ func (s *sess) emitFull(
 	event := s.event(adapter.MITMCaptureEvent{
 		RequestID:             reqID,
 		Complete:              complete,
+		Kind:                  s.scheme,
 		Method:                req.Method,
 		Path:                  path,
 		RequestHeaders:        rawReq,
@@ -351,6 +359,48 @@ func (s *sess) emitFull(
 			event.ResponseTrailers = cloneHeader(resp.Trailer)
 		}
 	}
+	s.engine.publishCaptured(event)
+}
+
+func (s *sess) emitWebSocketRejected(
+	start time.Time,
+	reqID string,
+	req *http.Request,
+	resp *http.Response,
+	path string,
+	rawReq map[string][]string,
+	rawResp map[string][]string,
+	reqBody []byte,
+	reqSize int64,
+	reqTrunc bool,
+	respBody []byte,
+	respSize int64,
+	respTrunc bool,
+) {
+	now := time.Now()
+	durationMs := now.Sub(start).Milliseconds()
+	if durationMs < 0 {
+		durationMs = 0
+	}
+	event := s.event(adapter.MITMCaptureEvent{
+		RequestID:             reqID,
+		Complete:              true,
+		Kind:                  EventKindWebSocket,
+		WSState:               wsStateRejected,
+		Method:                req.Method,
+		Path:                  path,
+		Status:                resp.StatusCode,
+		RequestHeaders:        rawReq,
+		ResponseHeaders:       rawResp,
+		RequestBody:           reqBody,
+		RequestBodySize:       reqSize,
+		RequestBodyTruncated:  reqTrunc,
+		ResponseBody:          respBody,
+		ResponseBodySize:      respSize,
+		ResponseBodyTruncated: respTrunc,
+		DurationMs:            durationMs,
+		Timestamp:             now.UnixMilli(),
+	})
 	s.engine.publishCaptured(event)
 }
 

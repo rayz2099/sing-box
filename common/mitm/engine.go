@@ -2,12 +2,14 @@ package mitm
 
 import (
 	"context"
+	"crypto/tls"
 	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -29,9 +31,10 @@ type Engine struct {
 	scopes      []storedScope
 	filters     []adapter.MITMFilter
 	subs        []chan adapter.MITMCaptureEvent
-	diskState   *captureStateFile
-	skipPersist bool
-	skips       map[skipPair]struct{}
+	diskState     *captureStateFile
+	skipPersist   bool
+	skips         map[skipPair]struct{}
+	serverTLSBase *tls.Config
 }
 
 // storedScope 把 process_name 正则与 client_ip 前缀预编译进 Scope, 避免热路径重复解析.
@@ -176,6 +179,9 @@ func (e *Engine) SetEnabled(enabled bool) error {
 	}
 	// 为什么: 开关 Capture 必须让 curl 恢复或重试 Client Leg, 粘性 Bypass 只活在这一轮抓包.
 	e.skips = nil
+	if !enabled {
+		e.serverTLSBase = nil
+	}
 	return nil
 }
 
@@ -627,8 +633,12 @@ func (e *Engine) PublishBypass(ctx context.Context, metadata adapter.InboundCont
 	host := leafHint(metadata)
 	e.logger.WarnContext(ctx, "mitm bypass ", reason, " host=", host)
 	e.publish(captureEvent(metadata, adapter.MITMCaptureEvent{
-		Host:    host,
-		Warning: "mitm bypass: " + reason,
+		Complete:      true,
+		Kind:          EventKindBypass,
+		ErrorCategory: ErrCatBypass,
+		Host:          host,
+		Timestamp:     time.Now().UnixMilli(),
+		Warning:       "mitm bypass: " + reason,
 	}))
 }
 

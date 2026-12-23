@@ -42,38 +42,56 @@ func (c *bufConn) Read(p []byte) (int, error) {
 type peekedConn interface {
 	net.Conn
 	PeekedClientHello() *tls.ClientHelloInfo
+	HasEarlyData() bool
 }
 
 type peekedHelloConn struct {
 	net.Conn
-	hello *tls.ClientHelloInfo
+	hello        *tls.ClientHelloInfo
+	hasEarlyData bool
 }
 
 func (c *peekedHelloConn) PeekedClientHello() *tls.ClientHelloInfo {
 	return c.hello
 }
 
+func (c *peekedHelloConn) HasEarlyData() bool {
+	return c.hasEarlyData
+}
+
+type hsResult struct {
+	conn         net.Conn
+	hello        *tls.ClientHelloInfo
+	host         string
+	tlsVersion   string
+	tlsResumed   bool
+	earlySkipped int64
+}
+
 // sess 绑住一次拦截的两段连接 (HTTPS 双段 TLS 或 HTTP 明文 TCP).
 // 为什么: Filter/Capture 只活在两段之间, Origin 必须按需建, 否则 block 也会打真站.
 type sess struct {
-	ctx       context.Context
-	engine    *Engine
-	meta      adapter.InboundContext
-	dialer    N.Dialer
-	filters   []adapter.MITMFilter
-	sid       string
-	host      string
-	scheme    string
-	plainHTTP bool
-	alpns     []string
-	neg       string
-	cli       net.Conn
-	cliR      *bufio.Reader
-	orig      net.Conn
-	origR     *bufio.Reader
-	h2cc      *http2.ClientConn
-	h1Tr      *http.Transport
-	origMu    sync.Mutex
+	ctx              context.Context
+	engine           *Engine
+	meta             adapter.InboundContext
+	dialer           N.Dialer
+	filters          []adapter.MITMFilter
+	sid              string
+	host             string
+	scheme           string
+	plainHTTP        bool
+	alpns            []string
+	neg              string
+	tlsVersion       string
+	tlsResumed       bool
+	earlyDataSkipped int64
+	cli              net.Conn
+	cliR             *bufio.Reader
+	orig             net.Conn
+	origR            *bufio.Reader
+	h2cc             *http2.ClientConn
+	h1Tr             *http.Transport
+	origMu           sync.Mutex
 }
 
 func (e *Engine) Intercept(
@@ -114,49 +132,66 @@ func (e *Engine) Intercept(
 		e.bypass(ctx, conn, metadata, dialer, onClose, "client hello")
 		return
 	}
-	cli, hello, host, err := e.hsClient(ctx, conn, metadata)
+	hs, err := e.hsClient(ctx, conn, metadata)
 	if err != nil {
 		// Client Leg 验签失败必须进 ERROR: tun 的 err.log 只收 warn/error, 只推 WS 会让本机看起来像「没 MITM」.
-		e.logHsFail(ctx, metadata, err)
-		e.markSkip(metadata)
-		e.logger.WarnContext(ctx, "mitm client handshake failed, later Bypass host=", leafHint(metadata), " process=", skipOwnerFromMeta(metadata))
+		cat := classifyHandshakeError(err)
+		e.logHsFail(ctx, metadata, cat, err)
+		if ctx.Err() == nil {
+			e.markSkip(metadata)
+			e.logger.WarnContext(ctx, "mitm client handshake failed, later Bypass host=", leafHint(metadata), " category=", cat, " process=", skipOwnerFromMeta(metadata))
+		}
 		e.publishCaptured(captureEvent(metadata, adapter.MITMCaptureEvent{
-			Host:      leafHint(metadata),
-			Scheme:    "https",
-			Timestamp: time.Now().UnixMilli(),
-			Warning:   err.Error(),
+			Complete:      true,
+			Kind:          EventKindTLSError,
+			ErrorCategory: cat,
+			Host:          leafHint(metadata),
+			Scheme:        "https",
+			Timestamp:     time.Now().UnixMilli(),
+			Warning:       err.Error(),
 		}))
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
 
-	s := &sess{
-		ctx:     ctx,
-		engine:  e,
-		meta:    metadata,
-		dialer:  dialer,
-		filters: sortedFilters(e.snapshotFilters()),
-		sid:     newSessID(host),
-		host:    host,
-		scheme:  "https",
-		alpns:   httpALPNs(hello.SupportedProtos),
-		neg:     cli.ConnectionState().NegotiatedProtocol,
-		cli:     cli,
+	var neg string
+	if tc, ok := hs.conn.(clientTLSConn); ok {
+		neg = tc.ConnectionState().NegotiatedProtocol
 	}
-	e.logSess(ctx, metadata, host, s.neg)
+	s := &sess{
+		ctx:              ctx,
+		engine:           e,
+		meta:             metadata,
+		dialer:           dialer,
+		filters:          sortedFilters(e.snapshotFilters()),
+		sid:              newSessID(hs.host),
+		host:             hs.host,
+		scheme:           "https",
+		alpns:            httpALPNs(hs.hello.SupportedProtos),
+		neg:              neg,
+		tlsVersion:       hs.tlsVersion,
+		tlsResumed:       hs.tlsResumed,
+		earlyDataSkipped: hs.earlySkipped,
+		cli:              hs.conn,
+	}
+	e.logSess(ctx, metadata, hs.host, s.neg, s.tlsVersion, s.tlsResumed, s.earlyDataSkipped)
 
 	err = s.serve()
 	s.closeOrig()
-	_ = cli.Close()
+	_ = hs.conn.Close()
 	s.finishOnClose(err, onClose)
 }
 
 func (s *sess) finishOnClose(err error, onClose N.CloseHandlerFunc) {
 	if err != nil && !isNormalClose(err) {
-		s.engine.logger.ErrorContext(s.ctx, "mitm intercept: ", err)
+		cat := classifyHandshakeError(err)
+		s.engine.logger.ErrorContext(s.ctx, "mitm intercept category=", cat, " err=", err)
 		s.engine.publishCaptured(s.event(adapter.MITMCaptureEvent{
-			Timestamp: time.Now().UnixMilli(),
-			Warning:   err.Error(),
+			Complete:      true,
+			Kind:          s.scheme,
+			ErrorCategory: cat,
+			Timestamp:     time.Now().UnixMilli(),
+			Warning:       err.Error(),
 		}))
 	} else {
 		err = nil
@@ -166,19 +201,76 @@ func (s *sess) finishOnClose(err error, onClose N.CloseHandlerFunc) {
 	}
 }
 
-// hsClient 用 Capture CA 终态 Client Leg.
-// 为什么: 无 SNI/Fqdn 时按 IP 乱签会让证书和目标对不上.
+func (e *Engine) getServerTLSBase() *tls.Config {
+	e.access.Lock()
+	defer e.access.Unlock()
+	if e.serverTLSBase == nil {
+		e.serverTLSBase = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	return e.serverTLSBase
+}
+
+// hsClient 用 Capture CA 终态 Client Leg，支持 SNI 绑定会话恢复与 RFC 8446 §4.2.10 0-RTT 拒绝协商.
+// 为什么: 无 SNI/Fqdn 时按 IP 乱签会让证书和目标对不上；共享 Ticket Key 时必须绑定 SNI 防止跨站复用会话.
 func (e *Engine) hsClient(
 	ctx context.Context,
 	conn net.Conn,
 	metadata adapter.InboundContext,
-) (*tls.Conn, *tls.ClientHelloInfo, string, error) {
+) (*hsResult, error) {
+	if pc, ok := conn.(peekedConn); ok && pc.HasEarlyData() {
+		edConn, hello, host, err := handshakeTLS13RejectEarlyData(
+			ctx,
+			conn,
+			metadata.Destination.Fqdn,
+			e.ca.leafFor,
+			selectALPNs,
+		)
+		if err != nil {
+			return nil, E.Cause(err, "mitm client handshake")
+		}
+		cs := edConn.ConnectionState()
+		return &hsResult{
+			conn:         edConn,
+			hello:        hello,
+			host:         host,
+			tlsVersion:   tlsVersionLabel(cs.Version),
+			tlsResumed:   cs.DidResume,
+			earlySkipped: edConn.EarlyDataSkipped(),
+		}, nil
+	}
+
 	var (
 		hello *tls.ClientHelloInfo
 		host  string
 	)
+	ticketBase := e.getServerTLSBase()
+	wrapSession := func(cs tls.ConnectionState, state *tls.SessionState) ([]byte, error) {
+		if cs.ServerName == "" {
+			return nil, nil
+		}
+		state.Extra = [][]byte{[]byte(skipHost(cs.ServerName))}
+		return ticketBase.EncryptTicket(cs, state)
+	}
+	unwrapSession := func(identity []byte, cs tls.ConnectionState) (*tls.SessionState, error) {
+		if cs.ServerName == "" {
+			return nil, nil
+		}
+		state, err := ticketBase.DecryptTicket(identity, cs)
+		if err != nil || state == nil {
+			return nil, err
+		}
+		if len(state.Extra) != 1 || string(state.Extra[0]) != skipHost(cs.ServerName) {
+			return nil, nil
+		}
+		return state, nil
+	}
+
 	cli := tls.Server(conn, &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion:    tls.VersionTLS12,
+		WrapSession:   wrapSession,
+		UnwrapSession: unwrapSession,
 		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
 			name, err := leafName(chi.ServerName, metadata.Destination.Fqdn)
 			if err != nil {
@@ -197,21 +289,30 @@ func (e *Engine) hsClient(
 			hello = &copied
 			host = name
 			return &tls.Config{
-				Certificates: []tls.Certificate{*leaf},
-				NextProtos:   next,
-				MinVersion:   tls.VersionTLS12,
+				Certificates:  []tls.Certificate{*leaf},
+				NextProtos:    next,
+				MinVersion:    tls.VersionTLS12,
+				WrapSession:   wrapSession,
+				UnwrapSession: unwrapSession,
 			}, nil
 		},
 	})
 	err := cli.HandshakeContext(ctx)
 	if err != nil {
-		return nil, nil, "", E.Cause(err, "mitm client handshake")
+		return nil, E.Cause(err, "mitm client handshake")
 	}
 	if hello == nil || host == "" {
 		_ = cli.Close()
-		return nil, nil, "", E.New("mitm leaf requires server name")
+		return nil, E.New("mitm leaf requires server name")
 	}
-	return cli, hello, host, nil
+	cs := cli.ConnectionState()
+	return &hsResult{
+		conn:       cli,
+		hello:      hello,
+		host:       host,
+		tlsVersion: tlsVersionLabel(cs.Version),
+		tlsResumed: cs.DidResume,
+	}, nil
 }
 
 // hsOrigin 用已选 dialer 建 Origin TLS.
@@ -335,14 +436,15 @@ func (s *sess) closeOrig() {
 func (e *Engine) logHsFail(
 	ctx context.Context,
 	metadata adapter.InboundContext,
+	category string,
 	err error,
 ) {
 	host := leafHint(metadata)
 	if metadata.ProcessInfo != nil && metadata.ProcessInfo.ProcessPath != "" {
-		e.logger.ErrorContext(ctx, "mitm client handshake: ", err, " host=", host, " process=", metadata.ProcessInfo.ProcessPath, " pid=", metadata.ProcessInfo.ProcessID)
+		e.logger.ErrorContext(ctx, "mitm client handshake: ", err, " category=", category, " host=", host, " process=", metadata.ProcessInfo.ProcessPath, " pid=", metadata.ProcessInfo.ProcessID)
 		return
 	}
-	e.logger.ErrorContext(ctx, "mitm client handshake: ", err, " host=", host)
+	e.logger.ErrorContext(ctx, "mitm client handshake: ", err, " category=", category, " host=", host)
 }
 
 func (e *Engine) logSess(
@@ -350,16 +452,19 @@ func (e *Engine) logSess(
 	metadata adapter.InboundContext,
 	sni string,
 	neg string,
+	tlsVer string,
+	resumed bool,
+	earlySkipped int64,
 ) {
 	if metadata.ProcessInfo != nil && metadata.ProcessInfo.ProcessPath != "" {
 		if metadata.ProcessInfo.ProcessID != 0 {
-			e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " process=", metadata.ProcessInfo.ProcessPath, " pid=", metadata.ProcessInfo.ProcessID)
+			e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " tls=", tlsVer, " resumed=", resumed, " early_skipped=", earlySkipped, " process=", metadata.ProcessInfo.ProcessPath, " pid=", metadata.ProcessInfo.ProcessID)
 			return
 		}
-		e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " process=", metadata.ProcessInfo.ProcessPath)
+		e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " tls=", tlsVer, " resumed=", resumed, " early_skipped=", earlySkipped, " process=", metadata.ProcessInfo.ProcessPath)
 		return
 	}
-	e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " client=", clientIPString(metadata))
+	e.logger.InfoContext(ctx, "mitm intercept sni=", sni, " alpn=", neg, " tls=", tlsVer, " resumed=", resumed, " early_skipped=", earlySkipped, " client=", clientIPString(metadata))
 }
 
 func leafName(sni string, fqdn string) (string, error) {
@@ -418,13 +523,16 @@ func PeekClientHello(ctx context.Context, conn net.Conn) (*tls.ClientHelloInfo, 
 		},
 	}).HandshakeContext(ctx)
 	replay := conn
+	var hasEarlyData bool
 	if cache.Len() > 0 {
-		replay = sbufio.NewCachedConn(conn, buf.As(cache.Bytes()).ToOwned())
+		raw := cache.Bytes()
+		hasEarlyData, _ = inspectRawClientHello(raw)
+		replay = sbufio.NewCachedConn(conn, buf.As(raw).ToOwned())
 	}
 	if hello == nil {
 		return nil, replay, err
 	}
-	return hello, &peekedHelloConn{Conn: replay, hello: hello}, nil
+	return hello, &peekedHelloConn{Conn: replay, hello: hello, hasEarlyData: hasEarlyData}, nil
 }
 
 func (e *Engine) bypass(
@@ -501,6 +609,15 @@ func (s *sess) event(event adapter.MITMCaptureEvent) adapter.MITMCaptureEvent {
 	}
 	if event.ALPN == "" {
 		event.ALPN = s.neg
+	}
+	if event.TLSVersion == "" {
+		event.TLSVersion = s.tlsVersion
+	}
+	if s.tlsResumed {
+		event.TLSResumed = true
+	}
+	if event.EarlyDataSkipped == 0 && s.earlyDataSkipped > 0 {
+		event.EarlyDataSkipped = s.earlyDataSkipped
 	}
 	fillOwner(&event, s.meta.ProcessInfo)
 	return event

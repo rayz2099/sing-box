@@ -91,7 +91,7 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 
 	reqID := newSessID(s.sid)
 	reqData, reqSize, reqTrunc := reqCapture.snapshot()
-	s.emitFull(start, reqID, false, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
+	s.emitH2(start, reqID, false, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
 
 	respBody, respSize, respTrunc := copyWithFlushAndTap(writer, resp.Body, s.maxBodyBytes())
 	for key, values := range resp.Trailer {
@@ -100,7 +100,66 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 		}
 	}
 	reqData, reqSize, reqTrunc = reqCapture.snapshot()
-	s.emitFull(start, reqID, true, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respBody, respSize, respTrunc)
+	s.emitH2(start, reqID, true, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respBody, respSize, respTrunc)
+}
+
+func (s *sess) emitH2(
+	start time.Time,
+	reqID string,
+	complete bool,
+	req *http.Request,
+	resp *http.Response,
+	path string,
+	rawReq map[string][]string,
+	rawResp map[string][]string,
+	reqBody []byte,
+	reqSize int64,
+	reqTrunc bool,
+	respBody []byte,
+	respSize int64,
+	respTrunc bool,
+) {
+	kind := EventKindHTTPS
+	ct := ""
+	if resp != nil {
+		ct = strings.ToLower(resp.Header.Get("Content-Type"))
+	}
+	if !complete || strings.Contains(ct, "text/event-stream") || strings.Contains(ct, "application/grpc") {
+		kind = EventKindH2Stream
+	}
+	now := time.Now()
+	durationMs := now.Sub(start).Milliseconds()
+	if durationMs < 0 {
+		durationMs = 0
+	}
+	event := s.event(adapter.MITMCaptureEvent{
+		RequestID:             reqID,
+		Complete:              complete,
+		Kind:                  kind,
+		Method:                req.Method,
+		Path:                  path,
+		RequestHeaders:        rawReq,
+		RequestBody:           reqBody,
+		RequestBodySize:       reqSize,
+		RequestBodyTruncated:  reqTrunc,
+		ResponseBody:          respBody,
+		ResponseBodySize:      respSize,
+		ResponseBodyTruncated: respTrunc,
+		DurationMs:            durationMs,
+		Timestamp:             now.UnixMilli(),
+	})
+	if resp != nil {
+		event.Status = resp.StatusCode
+		if rawResp != nil {
+			event.ResponseHeaders = rawResp
+		} else {
+			event.ResponseHeaders = cloneHeader(resp.Header)
+		}
+		if complete && len(resp.Trailer) > 0 {
+			event.ResponseTrailers = cloneHeader(resp.Trailer)
+		}
+	}
+	s.engine.publishCaptured(event)
 }
 
 func (s *sess) publishH2Warning(start time.Time, method, path string, rawReq map[string][]string, err error) {
@@ -110,6 +169,9 @@ func (s *sess) publishH2Warning(start time.Time, method, path string, rawReq map
 		durationMs = 0
 	}
 	s.engine.publishCaptured(s.event(adapter.MITMCaptureEvent{
+		Complete:       true,
+		Kind:           EventKindH2Stream,
+		ErrorCategory:  classifyHandshakeError(err),
 		Method:         method,
 		Path:           path,
 		RequestHeaders: rawReq,

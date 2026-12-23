@@ -85,6 +85,16 @@ type MITMCaptureEvent struct {
 	SessionID             string              `json:"session_id"`
 	RequestID             string              `json:"request_id,omitempty"`
 	Complete              bool                `json:"complete,omitempty"`
+	Kind                  string              `json:"kind,omitempty"`
+	ErrorCategory         string              `json:"error_category,omitempty"`
+	TLSVersion            string              `json:"tls_version,omitempty"`
+	TLSResumed            bool                `json:"tls_resumed,omitempty"`
+	EarlyDataSkipped      int64               `json:"early_data_skipped,omitempty"`
+	WSState               string              `json:"ws_state,omitempty"`
+	WSUpFrames            int64               `json:"ws_up_frames,omitempty"`
+	WSDownFrames          int64               `json:"ws_down_frames,omitempty"`
+	WSCloseCode           int                 `json:"ws_close_code,omitempty"`
+	WSCloseReason         string              `json:"ws_close_reason,omitempty"`
 	Host                  string              `json:"host"`
 	Scheme                string              `json:"scheme,omitempty"`
 	ClientIP              string              `json:"client_ip,omitempty"`
