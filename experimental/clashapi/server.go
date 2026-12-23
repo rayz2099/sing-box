@@ -78,7 +78,6 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		},
 		trafficManager:           trafficManager,
 		logDebug:                 logFactory.Level() >= log.LevelDebug,
-		modeList:                 options.ModeList,
 		externalController:       options.ExternalController != "",
 		externalUIDownloadURL:    options.ExternalUIDownloadURL,
 		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
@@ -87,14 +86,7 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 	if s.urlTestHistory == nil {
 		s.urlTestHistory = urltest.NewHistoryStorage()
 	}
-	defaultMode := "Rule"
-	if options.DefaultMode != "" {
-		defaultMode = options.DefaultMode
-	}
-	if !common.Contains(s.modeList, defaultMode) {
-		s.modeList = append([]string{defaultMode}, s.modeList...)
-	}
-	s.mode = defaultMode
+	s.modeList, s.mode = normalizeServerModes(options.ModeList, options.DefaultMode)
 	//goland:noinspection GoDeprecation
 	//nolint:staticcheck
 	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
@@ -141,6 +133,65 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		})
 	}
 	return s, nil
+}
+
+// normalizeServerModes 规范化 Clash API 可用模式列表并解析初始默认模式。
+// 路由/DNS 规则通常只显式声明 direct/global 覆盖，rule 是隐式兜底模式，
+// 若在 global/direct 启动时漏掉 rule，运行时将无法切回规则模式。
+func normalizeServerModes(rawList []string, configuredDefault string) ([]string, string) {
+	modeList := make([]string, 0, len(rawList)+2)
+	for _, raw := range rawList {
+		if raw == "" || containsModeFold(modeList, raw) {
+			continue
+		}
+		modeList = append(modeList, raw)
+	}
+
+	defaultMode := "Rule"
+	if configuredDefault != "" {
+		defaultMode = configuredDefault
+	}
+
+	if !containsModeFold(modeList, "rule") {
+		ruleLabel := inferRuleModeLabel(modeList, defaultMode)
+		modeList = append([]string{ruleLabel}, modeList...)
+	}
+
+	if matched, ok := findModeFold(modeList, defaultMode); ok {
+		return modeList, matched
+	}
+	modeList = append([]string{defaultMode}, modeList...)
+	return modeList, defaultMode
+}
+
+func inferRuleModeLabel(modeList []string, defaultMode string) string {
+	if strings.EqualFold(defaultMode, "rule") {
+		return defaultMode
+	}
+	if len(modeList) > 0 {
+		if modeList[0] == strings.ToLower(modeList[0]) {
+			return "rule"
+		}
+		return "Rule"
+	}
+	if defaultMode == strings.ToLower(defaultMode) {
+		return "rule"
+	}
+	return "Rule"
+}
+
+func findModeFold(modeList []string, target string) (string, bool) {
+	for _, mode := range modeList {
+		if strings.EqualFold(mode, target) {
+			return mode, true
+		}
+	}
+	return "", false
+}
+
+func containsModeFold(modeList []string, target string) bool {
+	_, ok := findModeFold(modeList, target)
+	return ok
 }
 
 func (s *Server) Name() string {
