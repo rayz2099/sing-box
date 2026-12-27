@@ -48,6 +48,8 @@ type Inbound struct {
 	stack                       string
 	tunIf                       tun.Tun
 	tunStack                    tun.Stack
+	precreatedTUNName           string
+	precreatedTUNFlags          uint16
 	platformInterface           adapter.PlatformInterface
 	platformOptions             option.TunPlatformOptions
 	autoRedirect                tun.AutoRedirect
@@ -387,19 +389,33 @@ func (t *Inbound) Start(stage adapter.StartStage) error {
 			}
 		}
 		monitor.Start("open interface")
+		var (
+			preName  string
+			preFlags uint16
+		)
 		if t.platformInterface != nil && t.platformInterface.UsePlatformInterface() {
 			tunInterface, err = t.platformInterface.OpenInterface(&tunOptions, t.platformOptions)
 		} else {
 			if HookBeforeCreatePlatformInterface != nil {
 				HookBeforeCreatePlatformInterface()
 			}
+			preName, preFlags, err = prepareLinuxTUNIPv6(tunOptions)
+			if err != nil {
+				monitor.Finish()
+				return E.Cause(err, "prepare tun ipv6")
+			}
 			tunInterface, err = tun.New(tunOptions)
+			if err != nil {
+				cleanupLinuxPrecreatedTUN(preName, preFlags)
+			}
 		}
 		monitor.Finish()
 		t.tunOptions.Name = tunOptions.Name
 		if err != nil {
 			return E.Cause(err, "configure tun interface")
 		}
+		t.precreatedTUNName = preName
+		t.precreatedTUNFlags = preFlags
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
 		var (
@@ -463,11 +479,17 @@ func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
 }
 
 func (t *Inbound) Close() error {
-	return common.Close(
+	err := common.Close(
 		t.tunStack,
 		t.tunIf,
 		t.autoRedirect,
 	)
+	if t.precreatedTUNName != "" {
+		cleanupLinuxPrecreatedTUN(t.precreatedTUNName, t.precreatedTUNFlags)
+		t.precreatedTUNName = ""
+		t.precreatedTUNFlags = 0
+	}
+	return err
 }
 
 func (t *Inbound) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
