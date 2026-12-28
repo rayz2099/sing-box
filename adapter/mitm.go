@@ -22,6 +22,10 @@ type MITMEngine interface {
 	RemoveFilter(id string) error
 	Filters() []MITMFilter
 
+	SkipMediaBody() bool
+	SetSkipMediaBody(skip bool)
+	ReplaceState(scopes []MITMScope, filters []MITMFilter, skipMediaBody bool, scopeRestricted bool) error
+
 	// Match 只看能不能拆 Client Leg: Capture 开, 有 SNI/Fqdn, 命中 Scope (域名 ∩ 进程).
 	// 协议门槛在 Router: 已知非 TLS 不进; 无 sniff 时 peek SNI 再 Match. QUIC 只 Bypass.
 	Match(metadata *InboundContext) bool
@@ -59,9 +63,10 @@ type MITMFilter struct {
 	When            MITMFilterWhen   `json:"when,omitempty"`
 	Request         *MITMHeaderPatch `json:"request,omitempty"`
 	Response        *MITMHeaderPatch `json:"response,omitempty"`
-	Status          int              `json:"status,omitempty"`
-	Target          string           `json:"target,omitempty"`
-	MockBody        string           `json:"mock_body,omitempty"`
+	Status             int              `json:"status,omitempty"`
+	Target             string           `json:"target,omitempty"`
+	InsecureSkipVerify bool             `json:"insecure_skip_verify,omitempty"`
+	MockBody           string           `json:"mock_body,omitempty"`
 	BodyPattern     string           `json:"body_pattern,omitempty"`
 	BodyReplacement string           `json:"body_replacement,omitempty"`
 }

@@ -305,9 +305,14 @@ func signLeaf(
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	// 为什么: 预解析 Leaf 避免 crypto/tls 在每次客户端 TLS 握手时重复解析证书 DER。
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
 	return &tls.Certificate{
 		Certificate: [][]byte{der, parent.Raw},
 		PrivateKey:  key,
-		Leaf:        nil,
+		Leaf:        leaf,
 	}, notAfter, nil
 }

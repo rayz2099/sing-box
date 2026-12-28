@@ -10,8 +10,10 @@ type MITMOptions struct {
 	StatePath       string      `json:"state_path,omitempty"`
 	AutoGenerate    bool        `json:"auto_generate,omitempty"`
 	Insecure        bool        `json:"insecure,omitempty"`
-	Enabled         bool        `json:"enabled,omitempty"`
+	Enabled         bool         `json:"enabled,omitempty"`
 	MaxBodyBytes    int          `json:"max_body_bytes,omitempty"`
+	SkipMediaBody   *bool        `json:"skip_media_body,omitempty"`
+	ScopeRestricted bool         `json:"scope_restricted,omitempty"`
 	DisablePersist  bool         `json:"disable_persist,omitempty"`
 	Scopes          []MITMScope  `json:"scopes,omitempty"`
 	Filters         []MITMFilter `json:"filters,omitempty"`
@@ -35,9 +37,10 @@ type MITMFilter struct {
 	When            MITMFilterWhen   `json:"when,omitempty"`
 	Request         *MITMHeaderPatch `json:"request,omitempty"`
 	Response        *MITMHeaderPatch `json:"response,omitempty"`
-	Status          int              `json:"status,omitempty"`
-	Target          string           `json:"target,omitempty"`
-	MockBody        string           `json:"mock_body,omitempty"`
+	Status             int              `json:"status,omitempty"`
+	Target             string           `json:"target,omitempty"`
+	InsecureSkipVerify bool             `json:"insecure_skip_verify,omitempty"`
+	MockBody           string           `json:"mock_body,omitempty"`
 	BodyPattern     string           `json:"body_pattern,omitempty"`
 	BodyReplacement string           `json:"body_replacement,omitempty"`
 }

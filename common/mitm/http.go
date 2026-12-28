@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -14,7 +15,38 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const defaultMaxBodyBytes = 1 << 20
+const (
+	defaultMaxBodyBytes   = 1 << 20
+	fastCopyChunkSize     = 64 * 1024
+	streamFlushChunkSize  = 16 * 1024
+)
+
+// shouldSkipMediaBody 在响应为媒体或二进制大文件且未命中 body 重写时跳过 1 MiB 抓包缓冲，
+// 降低图片密集页面的内存拷贝与 GC 抖动。
+func shouldSkipMediaBody(engine *Engine, resp *http.Response, hasBodyRewrite bool) bool {
+	if hasBodyRewrite || engine == nil || !engine.SkipMediaBody() || resp == nil {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	return strings.HasPrefix(ct, "image/") ||
+		strings.HasPrefix(ct, "video/") ||
+		strings.HasPrefix(ct, "audio/") ||
+		strings.HasPrefix(ct, "font/") ||
+		strings.HasPrefix(ct, "application/octet-stream")
+}
+
+// isStreamingResponse 仅对 SSE、gRPC 或未知长度的响应（含实时音视频流）逐片 Flush，
+// 已知长度的静态图片/资源走批量写入避免每 16 KiB 强制冲刷。
+func isStreamingResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") || strings.Contains(ct, "application/grpc") {
+		return true
+	}
+	return resp.ContentLength < 0
+}
 
 // reqBodyCapture 记录有界抓包后的请求体切片与总字节数；
 // 当体积超过上限时停止缓冲并改用流式转发，避免大上传把内核打 OOM。
@@ -146,7 +178,9 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	upgrade := isH1WebSocket(req)
 	closeRequested := req.Close
 
-	filterRes := applyRequestFilters(s.filters, req, s.scheme)
+	// 每个 HTTP/1.1 请求获取一次最新不可变 Filter 快照，确保热开关分组对存量长连接立即生效。
+	filters := s.engine.snapshotFilters()
+	filterRes := applyRequestFilters(filters, req, s.scheme)
 	if filterRes.shortCircuit {
 		hdr := filterRes.headers
 		if hdr == nil {
@@ -194,26 +228,74 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	}
 	req.URL.Host = req.Host
 
-	orig, err := s.writeOrigH1(req, reqCapture.rewindable)
-	if err != nil {
-		return false, err
+	var (
+		orig         net.Conn
+		resp         *http.Response
+		originClosed bool
+		isForward    = filterRes.forwardURL != ""
+	)
+	if isForward && upgrade {
+		targetURL, parseErr := url.Parse(strings.TrimSpace(filterRes.forwardURL))
+		if parseErr != nil {
+			return false, E.Cause(parseErr, "mitm forward websocket parse target url")
+		}
+		orig, err = s.engine.dialForwardConn(s.ctx, s.dialer, targetURL, filterRes.forwardInsecure)
+		if err != nil {
+			return false, err
+		}
+		upReq := req.Clone(s.ctx)
+		upReq.RequestURI = ""
+		upReq.URL = targetURL
+		if filterRes.forwardExplicitHost != "" {
+			upReq.Host = filterRes.forwardExplicitHost
+		} else {
+			upReq.Host = targetURL.Host
+		}
+		if err = upReq.Write(orig); err != nil {
+			_ = orig.Close()
+			return false, E.Cause(err, "mitm forward websocket write upgrade")
+		}
+		resp, err = http.ReadResponse(bufio.NewReader(orig), upReq)
+		if err != nil {
+			_ = orig.Close()
+			return false, E.Cause(err, "mitm forward websocket read response")
+		}
+		originClosed = resp.Close
+	} else if isForward {
+		resp, err = s.engine.roundTripForward(s.ctx, s.dialer, req, filterRes.forwardURL, filterRes.forwardExplicitHost, filterRes.forwardInsecure)
+		if err != nil {
+			return false, err
+		}
+		originClosed = true
+	} else {
+		orig, err = s.writeOrigH1(req, reqCapture.rewindable)
+		if err != nil {
+			return false, err
+		}
+		if s.origR == nil {
+			s.origR = bufio.NewReader(orig)
+		}
+		resp, err = http.ReadResponse(s.origR, req)
+		if err != nil {
+			s.closeOrig()
+			return false, E.Cause(err, "mitm read origin http1")
+		}
+		originClosed = resp.Close
 	}
-	if s.origR == nil {
-		s.origR = bufio.NewReader(orig)
-	}
-	resp, err := http.ReadResponse(s.origR, req)
-	if err != nil {
-		s.closeOrig()
-		return false, E.Cause(err, "mitm read origin http1")
-	}
-	originClosed := resp.Close
-	applyResponseFilters(s.filters, req, resp, s.scheme, s.maxBodyBytes())
+	applyResponseFilters(filters, req, resp, s.scheme, s.maxBodyBytes(), filterRes.matchedForwardID)
 	rawResp := cloneHeader(resp.Header)
 	if !upgrade {
 		// 保留 Transfer-Encoding，避免 resp.Write(s.cli) 写出未知长度的响应时破坏 chunked 帧格式。
 		stripProxyOnlyHopHeaders(resp.Header, false)
 	}
-	if closeRequested {
+	// 上游返回既无 Content-Length 又无 Transfer-Encoding 的 EOF 定界响应时，必须关闭下游连接避免客户端永久等待。
+	eofDelimited := resp.ContentLength < 0 &&
+		len(resp.TransferEncoding) == 0 &&
+		resp.StatusCode != http.StatusSwitchingProtocols &&
+		resp.StatusCode != http.StatusNoContent &&
+		resp.StatusCode != http.StatusNotModified
+	closeDownstream := closeRequested || eofDelimited
+	if closeDownstream {
 		resp.Close = true
 	} else {
 		// 仅源站要求 Connection: close 时只重连上游，不能把 Client-Leg 的 keep-alive 连接一并掐断。
@@ -227,6 +309,9 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 			_ = resp.Body.Close()
 		}
 		if writeErr != nil {
+			if isForward && orig != nil {
+				_ = orig.Close()
+			}
 			return false, writeErr
 		}
 		return true, s.relayWebSocket(start, reqID, req, resp, path, rawReq, rawResp, orig)
@@ -236,7 +321,12 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	// 响应头到达时即推送一条事件，确保流式响应或未读完响应体的客户端也能即时看见请求。
 	s.emitFull(start, reqID, false, req, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
 
-	respTap := newBodyTapReadCloser(resp.Body, s.maxBodyBytes())
+	skipMedia := shouldSkipMediaBody(s.engine, resp, filterRes.hasBodyRewrite)
+	tapLimit := s.maxBodyBytes()
+	if skipMedia {
+		tapLimit = 0
+	}
+	respTap := newBodyTapReadCloser(resp.Body, tapLimit)
 	if respTap != nil {
 		resp.Body = respTap
 	}
@@ -245,9 +335,15 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	if resp.Body != nil {
 		_ = resp.Body.Close()
 	}
+	if isForward && upgrade && orig != nil {
+		_ = orig.Close()
+	}
 
 	reqData, reqSize, reqTrunc = reqCapture.snapshot()
 	respData, respSize, respTrunc := respTap.snapshot()
+	if skipMedia && respSize > 0 {
+		respTrunc = true
+	}
 	if upgrade {
 		s.emitWebSocketRejected(start, reqID, req, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, respData, respSize, respTrunc)
 	} else {
@@ -257,10 +353,10 @@ func (s *sess) roundH1(req *http.Request) (bool, error) {
 	if writeErr != nil {
 		return false, writeErr
 	}
-	if originClosed || closeRequested {
+	if (!isForward && originClosed) || closeDownstream {
 		s.closeOrig()
 	}
-	return closeRequested, nil
+	return closeDownstream, nil
 }
 
 func (s *sess) writeOrigH1(req *http.Request, rewindable bool) (net.Conn, error) {

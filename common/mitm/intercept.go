@@ -8,6 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +21,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	sbufio "github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/net/http2"
 )
@@ -75,7 +80,7 @@ type sess struct {
 	engine           *Engine
 	meta             adapter.InboundContext
 	dialer           N.Dialer
-	filters          []adapter.MITMFilter
+	filters          []storedFilter
 	sid              string
 	host             string
 	scheme           string
@@ -108,7 +113,7 @@ func (e *Engine) Intercept(
 			engine:    e,
 			meta:      metadata,
 			dialer:    dialer,
-			filters:   sortedFilters(e.snapshotFilters()),
+			filters:   e.snapshotFilters(),
 			sid:       newSessID(host),
 			host:      host,
 			scheme:    "http",
@@ -163,7 +168,7 @@ func (e *Engine) Intercept(
 		engine:           e,
 		meta:             metadata,
 		dialer:           dialer,
-		filters:          sortedFilters(e.snapshotFilters()),
+		filters:          e.snapshotFilters(),
 		sid:              newSessID(hs.host),
 		host:             hs.host,
 		scheme:           "https",
@@ -334,6 +339,7 @@ func (e *Engine) hsOrigin(
 		InsecureSkipVerify: e.options.Insecure,
 		RootCAs:            adapter.RootPoolFromContext(e.ctx),
 		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: e.originSessionCache,
 	}
 	orig := tls.Client(raw, cfg)
 	err = orig.HandshakeContext(ctx)
@@ -342,6 +348,206 @@ func (e *Engine) hsOrigin(
 		return nil, E.Cause(err, "mitm origin handshake")
 	}
 	return orig, nil
+}
+
+// isLocalForwardHost 判断 transparent forward 的目标是否为本机、局域网、Tailscale 或无点主机名（如 wale），
+// 命中时直接走宿主机拨号，避免联调服务被误送入远程代理节点。
+func isLocalForwardHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".lan") ||
+		strings.HasSuffix(h, ".ts.net") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+			return true
+		}
+		cgnat := netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 0, 0}), 10)
+		return cgnat.Contains(addr)
+	}
+	return !strings.Contains(h, ".")
+}
+
+// dialForwardConn 为透明转发（尤其是 WebSocket Upgrade / Vite HMR）建立直连或代理上游连接，
+// 本地/局域网目标优先复用继承了防回环 mark 的 DefaultDialer。
+func (e *Engine) dialForwardConn(
+	ctx context.Context,
+	dialer N.Dialer,
+	targetURL *url.URL,
+	insecure bool,
+) (net.Conn, error) {
+	if targetURL == nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
+		return nil, E.New("mitm forward requires http/https target URL")
+	}
+	hostname := targetURL.Hostname()
+	portStr := targetURL.Port()
+	if portStr == "" {
+		if targetURL.Scheme == "https" {
+			portStr = "443"
+		} else {
+			portStr = "80"
+		}
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, E.Cause(err, "mitm forward invalid port")
+	}
+
+	var raw net.Conn
+	if isLocalForwardHost(hostname) {
+		addr := net.JoinHostPort(hostname, portStr)
+		if e.localDirectDialer != nil {
+			raw, err = e.localDirectDialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(addr))
+		} else {
+			netDialer := &net.Dialer{Timeout: 10 * time.Second}
+			raw, err = netDialer.DialContext(ctx, "tcp", addr)
+		}
+	} else {
+		if dialer == nil {
+			return nil, E.New("mitm forward remote target requires dialer: ", hostname)
+		}
+		raw, err = dialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(hostname, uint16(portNum)))
+	}
+	if err != nil {
+		return nil, E.Cause(err, "mitm forward dial")
+	}
+	if targetURL.Scheme != "https" {
+		return raw, nil
+	}
+	tlsConn := tls.Client(raw, &tls.Config{
+		ServerName:         hostname,
+		InsecureSkipVerify: insecure,
+		RootCAs:            adapter.RootPoolFromContext(e.ctx),
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: e.originSessionCache,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, E.Cause(err, "mitm forward tls handshake")
+	}
+	return tlsConn, nil
+}
+
+// roundTripForward 执行透明反向代理转发（Map Remote）：支持 HTTPS↔HTTP 协议转换、
+// 路径重写、自定义上游 Host（显式指定优先，否则跟随目标 Host）及可选忽略自签证书。
+func (e *Engine) roundTripForward(
+	ctx context.Context,
+	dialer N.Dialer,
+	req *http.Request,
+	targetRaw string,
+	explicitHost string,
+	insecure bool,
+) (*http.Response, error) {
+	targetURL, err := url.Parse(strings.TrimSpace(targetRaw))
+	if err != nil {
+		return nil, E.Cause(err, "mitm forward parse target url")
+	}
+	if (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
+		return nil, E.New("mitm forward requires http/https target URL: ", targetRaw)
+	}
+
+	outReq := req.Clone(ctx)
+	outReq.RequestURI = ""
+	outReq.URL = targetURL
+	if explicitHost != "" {
+		outReq.Host = explicitHost
+	} else {
+		outReq.Host = targetURL.Host
+	}
+
+	teHeader := outReq.Header.Get("Te")
+	stripHopHeaders(outReq.Header)
+	if strings.EqualFold(strings.TrimSpace(teHeader), "trailers") {
+		outReq.Header.Set("Te", "trailers")
+	}
+
+	hostname := targetURL.Hostname()
+	portStr := targetURL.Port()
+	if portStr == "" {
+		if targetURL.Scheme == "https" {
+			portStr = "443"
+		} else {
+			portStr = "80"
+		}
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, E.Cause(err, "mitm forward invalid port")
+	}
+
+	useDirect := isLocalForwardHost(hostname)
+	var (
+		tr          *http.Transport
+		closeOnDone bool
+	)
+	if useDirect {
+		if insecure && e.forwardDirectInsecureTr != nil {
+			tr = e.forwardDirectInsecureTr
+		} else if e.forwardDirectTr != nil {
+			tr = e.forwardDirectTr
+		}
+	}
+	if tr == nil {
+		if !useDirect && dialer == nil {
+			return nil, E.New("mitm forward remote target requires dialer: ", hostname)
+		}
+		netDialer := &net.Dialer{Timeout: 10 * time.Second}
+		tr = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			DisableCompression:    true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			DialContext: func(dialCtx context.Context, _ string, _ string) (net.Conn, error) {
+				if useDirect {
+					addr := net.JoinHostPort(hostname, portStr)
+					if e.localDirectDialer != nil {
+						return e.localDirectDialer.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddr(addr))
+					}
+					return netDialer.DialContext(dialCtx, "tcp", addr)
+				}
+				return dialer.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(hostname, uint16(portNum)))
+			},
+			TLSClientConfig: &tls.Config{
+				ServerName:         hostname,
+				InsecureSkipVerify: insecure,
+				RootCAs:            adapter.RootPoolFromContext(e.ctx),
+				MinVersion:         tls.VersionTLS12,
+				ClientSessionCache: e.originSessionCache,
+			},
+		}
+		closeOnDone = true
+	}
+
+	resp, err := tr.RoundTrip(outReq)
+	if err != nil {
+		if closeOnDone {
+			tr.CloseIdleConnections()
+		}
+		return nil, E.Cause(err, "mitm forward roundtrip")
+	}
+	if closeOnDone {
+		if resp.Body != nil {
+			origBody := resp.Body
+			resp.Body = readCloserWrapper{
+				Reader: origBody,
+				closeFn: func() error {
+					closeErr := origBody.Close()
+					tr.CloseIdleConnections()
+					return closeErr
+				},
+			}
+		} else {
+			tr.CloseIdleConnections()
+		}
+	}
+	return resp, nil
 }
 
 func (s *sess) serve() error {

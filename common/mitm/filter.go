@@ -19,21 +19,26 @@ type requestFilterResult struct {
 	headers             http.Header
 	body                []byte
 	stripAcceptEncoding bool
+	matchedForwardID    string
+	forwardURL          string
+	forwardInsecure     bool
+	forwardExplicitHost string
+	hasBodyRewrite      bool
 }
 
-// applyRequestFilters 在明文请求上执行 Rewrite / Filter 链（Header 修改、302/307 重定向、本地 Mock 与请求拦截）。
+// applyRequestFilters 在明文请求上执行 Rewrite / Filter 链（Header 修改、302/307 重定向、透明转发、本地 Mock 与请求拦截）。
 // 为什么: block/reject/redirect/mock 必须在两段 TLS 之间短路返回, 禁止继续建连请求源站; body 重写需剥离 Accept-Encoding 以便明文正则替换.
 func applyRequestFilters(
-	filters []adapter.MITMFilter,
+	filters []storedFilter,
 	req *http.Request,
 	scheme string,
 ) requestFilterResult {
 	fullURL := requestFullURL(req, scheme)
 	var out requestFilterResult
 
-	for _, filter := range sortedFilters(filters) {
-		urlRE, matched := matchFilterWhenURL(filter.When, req.Host, req.Method, req.URL.RequestURI(), fullURL)
-		if !matched {
+	for _, sf := range filters {
+		filter := sf.pub
+		if !matchStoredFilterWhen(sf, req.Host, req.Method, req.URL.RequestURI(), fullURL) {
 			continue
 		}
 		switch filter.Type {
@@ -51,8 +56,8 @@ func applyRequestFilters(
 				status = http.StatusFound
 			}
 			location := filter.Target
-			if urlRE != nil {
-				location = urlRE.ReplaceAllString(fullURL, filter.Target)
+			if sf.urlRE != nil {
+				location = sf.urlRE.ReplaceAllString(fullURL, filter.Target)
 			}
 			headers := make(http.Header)
 			headers.Set("Location", location)
@@ -77,68 +82,101 @@ func applyRequestFilters(
 			out.headers = headers
 			out.body = body
 			return out
+		case "forward":
+			// 第一条命中的 forward 规则完整决定 Target、Host、TLS 策略及其附属请求/响应头，防止多条规则混拼错乱。
+			if out.matchedForwardID != "" {
+				continue
+			}
+			target := filter.Target
+			if sf.urlRE != nil {
+				target = sf.urlRE.ReplaceAllString(fullURL, filter.Target)
+			}
+			out.matchedForwardID = filter.ID
+			out.forwardURL = target
+			out.forwardInsecure = filter.InsecureSkipVerify
+			if filter.Request != nil {
+				applyHeaderPatch(req.Header, filter.Request)
+				for k, v := range filter.Request.Set {
+					if strings.EqualFold(k, "Host") && strings.TrimSpace(v) != "" {
+						out.forwardExplicitHost = strings.TrimSpace(v)
+					}
+				}
+			}
 		case "header":
 			if filter.Request != nil {
 				applyHeaderPatch(req.Header, filter.Request)
 			}
 		case "body":
 			out.stripAcceptEncoding = true
+			out.hasBodyRewrite = true
 		}
 	}
 	return out
 }
 
 func applyResponseFilters(
-	filters []adapter.MITMFilter,
+	filters []storedFilter,
 	req *http.Request,
 	resp *http.Response,
 	scheme string,
 	maxBodyBytes int,
+	matchedForwardID string,
 ) {
 	fullURL := requestFullURL(req, scheme)
-	for _, filter := range sortedFilters(filters) {
-		_, matched := matchFilterWhenURL(filter.When, req.Host, req.Method, req.URL.RequestURI(), fullURL)
-		if !matched {
+	for _, sf := range filters {
+		filter := sf.pub
+		if !matchStoredFilterWhen(sf, req.Host, req.Method, req.URL.RequestURI(), fullURL) {
 			continue
 		}
 		switch filter.Type {
+		case "forward":
+			if filter.ID == matchedForwardID && filter.Response != nil {
+				applyHeaderPatch(resp.Header, filter.Response)
+			}
 		case "header":
 			if filter.Response != nil {
 				applyHeaderPatch(resp.Header, filter.Response)
 			}
 		case "body":
-			applyBodyRewrite(resp, filter.BodyPattern, filter.BodyReplacement, maxBodyBytes)
+			applyBodyRewrite(resp, sf.bodyRE, filter.BodyReplacement, maxBodyBytes)
 		}
 	}
 }
 
-func applyBodyRewrite(resp *http.Response, pattern, replacement string, maxBodyBytes int) {
-	if resp == nil || resp.Body == nil || pattern == "" {
-		return
-	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
+func applyBodyRewrite(resp *http.Response, re *regexp.Regexp, replacement string, maxBodyBytes int) {
+	if resp == nil || resp.Body == nil || re == nil {
 		return
 	}
 	limit := int64(maxBodyBytes)
 	if limit <= 0 {
 		limit = defaultMaxBodyBytes
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	_ = resp.Body.Close()
+	origBody := resp.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, limit+1))
 	if err != nil || int64(len(raw)) > limit {
-		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		// 超限或读取失败时把已读前缀拼回原始流并保留全部响应头，严禁关闭原流造成响应截断。
+		resp.Body = readCloserWrapper{
+			Reader:  io.MultiReader(bytes.NewReader(raw), origBody),
+			closeFn: origBody.Close,
+		}
 		return
 	}
+	_ = origBody.Close()
 
 	plain := raw
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-		if gz, gzErr := gzip.NewReader(bytes.NewReader(raw)); gzErr == nil {
-			if decoded, decErr := io.ReadAll(io.LimitReader(gz, limit+1)); decErr == nil && int64(len(decoded)) <= limit {
-				plain = decoded
-			}
-			_ = gz.Close()
+		gz, gzErr := gzip.NewReader(bytes.NewReader(raw))
+		if gzErr != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return
 		}
+		decoded, decErr := io.ReadAll(io.LimitReader(gz, limit+1))
+		_ = gz.Close()
+		if decErr != nil || int64(len(decoded)) > limit {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return
+		}
+		plain = decoded
 	}
 
 	rewritten := re.ReplaceAll(plain, []byte(replacement))
@@ -166,6 +204,44 @@ func requestFullURL(req *http.Request, scheme string) string {
 		reqPath = req.URL.RequestURI()
 	}
 	return s + "://" + host + reqPath
+}
+
+func matchStoredFilterWhen(
+	sf storedFilter,
+	host string,
+	method string,
+	path string,
+	fullURL string,
+) bool {
+	when := sf.pub.When
+	if len(when.Host) > 0 && !containsHost(when.Host, host) {
+		return false
+	}
+	if len(when.Method) > 0 && !containsFold(when.Method, method) {
+		return false
+	}
+	if len(when.PathPrefix) > 0 {
+		ok := false
+		for _, prefix := range when.PathPrefix {
+			if strings.HasPrefix(path, prefix) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	if sf.urlRE != nil {
+		target := fullURL
+		if target == "" {
+			target = "https://" + host + path
+		}
+		if !sf.urlRE.MatchString(target) {
+			return false
+		}
+	}
+	return true
 }
 
 func matchFilterWhen(
@@ -227,18 +303,6 @@ func applyHeaderPatch(header http.Header, patch *adapter.MITMHeaderPatch) {
 	for key, value := range patch.Set {
 		header.Set(key, value)
 	}
-}
-
-func sortedFilters(filters []adapter.MITMFilter) []adapter.MITMFilter {
-	out := append([]adapter.MITMFilter{}, filters...)
-	for i := 1; i < len(out); i++ {
-		j := i
-		for j > 0 && out[j-1].Priority > out[j].Priority {
-			out[j-1], out[j] = out[j], out[j-1]
-			j--
-		}
-	}
-	return out
 }
 
 func containsFold(list []string, value string) bool {

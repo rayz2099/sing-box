@@ -15,8 +15,6 @@ import (
 	"golang.org/x/net/http2"
 )
 
-const streamCopyChunkSize = 16 * 1024
-
 func (s *sess) serveH2() error {
 	server := &http2.Server{}
 	server.ServeConn(s.cli, &http2.ServeConnOpts{
@@ -33,7 +31,9 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	}
 	path := req.URL.RequestURI()
 	rawReq := cloneHeader(req.Header)
-	filterRes := applyRequestFilters(s.filters, req, s.scheme)
+	// 每个 HTTP/2 Stream 获取一次最新不可变 Filter 快照，确保关闭分组后同一长连接的后续 Stream 立即停止转发。
+	filters := s.engine.snapshotFilters()
+	filterRes := applyRequestFilters(filters, req, s.scheme)
 	if filterRes.shortCircuit {
 		for key, values := range filterRes.headers {
 			for _, value := range values {
@@ -58,7 +58,8 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	outReq := req.Clone(s.ctx)
+	// 使用当前 HTTP/2 Stream 的 Context 传播取消信号，避免客户端取消单个 Stream 后上游请求仍挂起。
+	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	if outReq.URL.Scheme == "" {
 		outReq.URL.Scheme = "https"
@@ -71,7 +72,12 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 		outReq.Header.Set("Te", "trailers")
 	}
 
-	resp, err := s.roundTripH2OrH1(outReq, reqCapture.rewindable)
+	var resp *http.Response
+	if filterRes.forwardURL != "" {
+		resp, err = s.engine.roundTripForward(req.Context(), s.dialer, outReq, filterRes.forwardURL, filterRes.forwardExplicitHost, filterRes.forwardInsecure)
+	} else {
+		resp, err = s.roundTripH2OrH1(outReq, reqCapture.rewindable)
+	}
 	if err != nil {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
 		s.publishH2Warning(start, req.Method, path, rawReq, err)
@@ -79,7 +85,7 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	applyResponseFilters(s.filters, outReq, resp, s.scheme, s.maxBodyBytes())
+	applyResponseFilters(filters, outReq, resp, s.scheme, s.maxBodyBytes(), filterRes.matchedForwardID)
 	rawResp := cloneHeader(resp.Header)
 	stripHopHeaders(resp.Header)
 	for key, values := range resp.Header {
@@ -93,7 +99,16 @@ func (s *sess) roundH2(writer http.ResponseWriter, req *http.Request) {
 	reqData, reqSize, reqTrunc := reqCapture.snapshot()
 	s.emitH2(start, reqID, false, outReq, resp, path, rawReq, rawResp, reqData, reqSize, reqTrunc, nil, 0, false)
 
-	respBody, respSize, respTrunc := copyWithFlushAndTap(writer, resp.Body, s.maxBodyBytes())
+	skipMedia := shouldSkipMediaBody(s.engine, resp, filterRes.hasBodyRewrite)
+	tapLimit := s.maxBodyBytes()
+	if skipMedia {
+		tapLimit = 0
+	}
+	flushPerChunk := isStreamingResponse(resp)
+	respBody, respSize, respTrunc := copyWithFlushAndTap(writer, resp.Body, tapLimit, flushPerChunk)
+	if skipMedia && respSize > 0 {
+		respTrunc = true
+	}
 	for key, values := range resp.Trailer {
 		for _, value := range values {
 			writer.Header().Add(http.TrailerPrefix+key, value)
@@ -181,10 +196,10 @@ func (s *sess) publishH2Warning(start time.Time, method, path string, rawReq map
 	}))
 }
 
-func copyWithFlushAndTap(writer http.ResponseWriter, body io.Reader, limit int) ([]byte, int64, bool) {
+func copyWithFlushAndTap(writer http.ResponseWriter, body io.Reader, limit int, flushPerChunk bool) ([]byte, int64, bool) {
 	flusher, canFlush := writer.(http.Flusher)
-	if canFlush {
-		// 先把状态码与响应头立刻推给下游，避免 SSE 首包卡在帧缓冲中。
+	if canFlush && flushPerChunk {
+		// 仅对 SSE/gRPC/流式响应把状态码与响应头立刻推给下游，避免静态图片频繁冲刷。
 		flusher.Flush()
 	}
 
@@ -193,7 +208,11 @@ func copyWithFlushAndTap(writer http.ResponseWriter, body io.Reader, limit int) 
 		total     int64
 		truncated bool
 	)
-	chunk := make([]byte, streamCopyChunkSize)
+	chunkSize := fastCopyChunkSize
+	if flushPerChunk {
+		chunkSize = streamFlushChunkSize
+	}
+	chunk := make([]byte, chunkSize)
 	for {
 		n, readErr := body.Read(chunk)
 		if n > 0 {
@@ -215,7 +234,7 @@ func copyWithFlushAndTap(writer http.ResponseWriter, body io.Reader, limit int) 
 			if _, writeErr := writer.Write(data); writeErr != nil {
 				break
 			}
-			if canFlush {
+			if canFlush && flushPerChunk {
 				flusher.Flush()
 			}
 		}

@@ -53,10 +53,14 @@ func (e *Engine) writeLocked() error {
 	for _, item := range e.scopes {
 		scopes = append(scopes, item.pub)
 	}
+	filters := make([]adapter.MITMFilter, 0, len(e.filters))
+	for _, item := range e.filters {
+		filters = append(filters, item.pub)
+	}
 	return writeStateFile(path, captureStateFile{
 		Enabled: e.enabled.Load(),
 		Scopes:  scopes,
-		Filters: append([]adapter.MITMFilter{}, e.filters...),
+		Filters: filters,
 	})
 }
 

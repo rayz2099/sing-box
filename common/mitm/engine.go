@@ -1,20 +1,27 @@
 package mitm
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
+	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
@@ -22,19 +29,32 @@ var _ adapter.MITMEngine = (*Engine)(nil)
 
 // Engine 持有 CaptureState. 热路径只读 snapshot, 注册走 COW.
 type Engine struct {
-	ctx         context.Context
-	logger      log.ContextLogger
-	options     option.MITMOptions
-	ca          *authority
-	enabled     atomic.Bool
-	access      sync.Mutex
-	scopes      []storedScope
-	filters     []adapter.MITMFilter
-	subs        []chan adapter.MITMCaptureEvent
-	diskState     *captureStateFile
-	skipPersist   bool
-	skips         map[skipPair]struct{}
-	serverTLSBase *tls.Config
+	ctx                context.Context
+	logger             log.ContextLogger
+	options            option.MITMOptions
+	ca                 *authority
+	enabled                 atomic.Bool
+	skipMediaBody           atomic.Bool
+	scopeRestricted         atomic.Bool
+	access                  sync.Mutex
+	scopes                  []storedScope
+	filters                 []storedFilter
+	subs                    []chan adapter.MITMCaptureEvent
+	diskState               *captureStateFile
+	skipPersist             bool
+	skips                   map[skipPair]struct{}
+	serverTLSBase           *tls.Config
+	originSessionCache      tls.ClientSessionCache
+	localDirectDialer       N.Dialer
+	forwardDirectTr         *http.Transport
+	forwardDirectInsecureTr *http.Transport
+}
+
+// storedFilter 预编译 Filter 中的 url_regex 与 body_pattern，避免每次 HTTP 请求重复编译正则。
+type storedFilter struct {
+	pub    adapter.MITMFilter
+	urlRE  *regexp.Regexp
+	bodyRE *regexp.Regexp
 }
 
 // storedScope 把 process_name 正则与 client_ip 前缀预编译进 Scope, 避免热路径重复解析.
@@ -49,12 +69,53 @@ func NewEngine(ctx context.Context, logger log.ContextLogger, options option.MIT
 	if err != nil {
 		return nil, err
 	}
-	engine := &Engine{
-		ctx:     ctx,
-		logger:  logger,
-		options: options,
-		ca:      ca,
+	sessionCache := tls.NewLRUClientSessionCache(256)
+	var localDirectDialer N.Dialer
+	// 复用 sing-box DefaultDialer 以继承默认网卡绑定与 Linux AutoRedirect mark，防止局域网直连回环进 TUN。
+	if d, dErr := dialer.NewDefault(ctx, option.DialerOptions{}); dErr == nil && d != nil {
+		localDirectDialer = d
 	}
+	rawDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	localDialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+		if localDirectDialer != nil {
+			return localDirectDialer.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddr(addr))
+		}
+		return rawDialer.DialContext(dialCtx, "tcp", addr)
+	}
+	newDirectTr := func(insecure bool) *http.Transport {
+		return &http.Transport{
+			DialContext:           localDialFn,
+			ForceAttemptHTTP2:     true,
+			DisableCompression:    true,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: insecure,
+				RootCAs:            adapter.RootPoolFromContext(ctx),
+				MinVersion:         tls.VersionTLS12,
+				ClientSessionCache: sessionCache,
+			},
+		}
+	}
+	engine := &Engine{
+		ctx:                     ctx,
+		logger:                  logger,
+		options:                 options,
+		ca:                      ca,
+		originSessionCache:      sessionCache,
+		localDirectDialer:       localDirectDialer,
+		forwardDirectTr:         newDirectTr(false),
+		forwardDirectInsecureTr: newDirectTr(true),
+	}
+	skipMedia := true
+	if options.SkipMediaBody != nil {
+		skipMedia = *options.SkipMediaBody
+	}
+	engine.skipMediaBody.Store(skipMedia)
+	engine.scopeRestricted.Store(options.ScopeRestricted)
 	if options.DisablePersist {
 		return engine, nil
 	}
@@ -126,11 +187,12 @@ func (e *Engine) Start(stage adapter.StartStage) error {
 			},
 			Request:         reqPatch,
 			Response:        respPatch,
-			Status:          filter.Status,
-			Target:          filter.Target,
-			MockBody:        filter.MockBody,
-			BodyPattern:     filter.BodyPattern,
-			BodyReplacement: filter.BodyReplacement,
+			Status:             filter.Status,
+			Target:             filter.Target,
+			InsecureSkipVerify: filter.InsecureSkipVerify,
+			MockBody:           filter.MockBody,
+			BodyPattern:        filter.BodyPattern,
+			BodyReplacement:    filter.BodyReplacement,
 		})
 		if err != nil {
 			return err
@@ -152,11 +214,162 @@ func (e *Engine) Close() error {
 		close(sub)
 	}
 	e.subs = nil
+	if e.forwardDirectTr != nil {
+		e.forwardDirectTr.CloseIdleConnections()
+	}
+	if e.forwardDirectInsecureTr != nil {
+		e.forwardDirectInsecureTr.CloseIdleConnections()
+	}
 	return nil
 }
 
 func (e *Engine) Enabled() bool {
 	return e.enabled.Load()
+}
+
+func (e *Engine) SkipMediaBody() bool {
+	return e.skipMediaBody.Load()
+}
+
+func (e *Engine) SetSkipMediaBody(skip bool) {
+	e.skipMediaBody.Store(skip)
+}
+
+func compileStoredScope(scope adapter.MITMScope) (storedScope, error) {
+	if scope.ID == "" {
+		return storedScope{}, E.New("mitm scope id is required")
+	}
+	if len(scope.Domain) == 0 && len(scope.DomainSuffix) == 0 && len(scope.ProcessName) == 0 && len(scope.ProcessID) == 0 && len(scope.ClientIP) == 0 {
+		return storedScope{}, E.New("mitm scope matcher is required")
+	}
+	if err := rejectGlobalWildcard(scope.Domain, scope.DomainSuffix); err != nil {
+		return storedScope{}, err
+	}
+	if err := rejectZeroProcessID(scope.ProcessID); err != nil {
+		return storedScope{}, err
+	}
+	nameRE, err := compileProcessNameRE(scope.ProcessName)
+	if err != nil {
+		return storedScope{}, err
+	}
+	clientPrefixes, err := parseClientIPs(scope.ClientIP)
+	if err != nil {
+		return storedScope{}, err
+	}
+	return storedScope{
+		pub:            scope,
+		nameRE:         nameRE,
+		clientPrefixes: clientPrefixes,
+	}, nil
+}
+
+func compileStoredFilter(filter adapter.MITMFilter) (storedFilter, error) {
+	if filter.ID == "" {
+		return storedFilter{}, E.New("mitm filter id is required")
+	}
+	var urlRE *regexp.Regexp
+	if filter.When.URLRegex != "" {
+		re, err := regexp.Compile(filter.When.URLRegex)
+		if err != nil {
+			return storedFilter{}, E.Cause(err, "invalid mitm filter url_regex")
+		}
+		urlRE = re
+	}
+	var bodyRE *regexp.Regexp
+	switch filter.Type {
+	case "header", "block", "reject", "redirect", "mock":
+	case "forward":
+		if strings.TrimSpace(filter.Target) == "" {
+			return storedFilter{}, E.New("mitm forward rewrite requires target")
+		}
+	case "body":
+		if filter.BodyPattern == "" {
+			return storedFilter{}, E.New("mitm body rewrite requires body_pattern")
+		}
+		re, err := regexp.Compile(filter.BodyPattern)
+		if err != nil {
+			return storedFilter{}, E.Cause(err, "invalid mitm body_pattern")
+		}
+		bodyRE = re
+	default:
+		return storedFilter{}, E.New("unknown mitm filter type: ", filter.Type)
+	}
+	return storedFilter{
+		pub:    filter,
+		urlRE:  urlRE,
+		bodyRE: bodyRE,
+	}, nil
+}
+
+// ReplaceState 在锁外完成全部 Scope 与 Filter 校验与预编译，随后单次加锁原子切换不可变快照；
+// 任意条目校验失败时保证运行态完全不变，避免清空重建窗口触发全量解密。
+func (e *Engine) ReplaceState(
+	scopes []adapter.MITMScope,
+	filters []adapter.MITMFilter,
+	skipMediaBody bool,
+	scopeRestricted bool,
+) error {
+	compiledScopes := make([]storedScope, 0, len(scopes))
+	seenScopes := make(map[string]struct{}, len(scopes))
+	needProc := false
+	for _, s := range scopes {
+		cs, err := compileStoredScope(s)
+		if err != nil {
+			return err
+		}
+		if _, dup := seenScopes[s.ID]; dup {
+			return E.New("mitm scope already exists: ", s.ID)
+		}
+		seenScopes[s.ID] = struct{}{}
+		if hasProcessConstraint(s) {
+			needProc = true
+		}
+		compiledScopes = append(compiledScopes, cs)
+	}
+
+	compiledFilters := make([]storedFilter, 0, len(filters))
+	seenFilters := make(map[string]struct{}, len(filters))
+	for _, f := range filters {
+		cf, err := compileStoredFilter(f)
+		if err != nil {
+			return err
+		}
+		if _, dup := seenFilters[f.ID]; dup {
+			return E.New("mitm filter already exists: ", f.ID)
+		}
+		seenFilters[f.ID] = struct{}{}
+		compiledFilters = append(compiledFilters, cf)
+	}
+	slices.SortStableFunc(compiledFilters, func(a, b storedFilter) int {
+		return cmp.Compare(a.pub.Priority, b.pub.Priority)
+	})
+
+	if needProc {
+		if router := service.FromContext[adapter.Router](e.ctx); router != nil {
+			router.EnsureFindProcess()
+		}
+	}
+
+	e.access.Lock()
+	defer e.access.Unlock()
+	prevScopes := e.scopes
+	prevFilters := e.filters
+	prevSkipMedia := e.skipMediaBody.Load()
+	prevRestricted := e.scopeRestricted.Load()
+
+	e.scopes = compiledScopes
+	e.filters = compiledFilters
+	e.skipMediaBody.Store(skipMediaBody)
+	e.scopeRestricted.Store(scopeRestricted)
+	if err := e.writeLocked(); err != nil {
+		e.scopes = prevScopes
+		e.filters = prevFilters
+		e.skipMediaBody.Store(prevSkipMedia)
+		e.scopeRestricted.Store(prevRestricted)
+		return err
+	}
+	e.skips = nil
+	return nil
 }
 
 func (e *Engine) SetEnabled(enabled bool) error {
@@ -271,32 +484,50 @@ func (e *Engine) AddFilter(filter adapter.MITMFilter) error {
 	if filter.ID == "" {
 		return E.New("mitm filter id is required")
 	}
+	var urlRE *regexp.Regexp
 	if filter.When.URLRegex != "" {
-		if _, err := regexp.Compile(filter.When.URLRegex); err != nil {
+		re, err := regexp.Compile(filter.When.URLRegex)
+		if err != nil {
 			return E.Cause(err, "invalid mitm filter url_regex")
 		}
+		urlRE = re
 	}
+	var bodyRE *regexp.Regexp
 	switch filter.Type {
 	case "header", "block", "reject", "redirect", "mock":
+	case "forward":
+		if strings.TrimSpace(filter.Target) == "" {
+			return E.New("mitm forward rewrite requires target")
+		}
 	case "body":
 		if filter.BodyPattern == "" {
 			return E.New("mitm body rewrite requires body_pattern")
 		}
-		if _, err := regexp.Compile(filter.BodyPattern); err != nil {
+		re, err := regexp.Compile(filter.BodyPattern)
+		if err != nil {
 			return E.Cause(err, "invalid mitm body_pattern")
 		}
+		bodyRE = re
 	default:
 		return E.New("unknown mitm filter type: ", filter.Type)
 	}
 	e.access.Lock()
 	defer e.access.Unlock()
 	for _, item := range e.filters {
-		if item.ID == filter.ID {
+		if item.pub.ID == filter.ID {
 			return E.New("mitm filter already exists: ", filter.ID)
 		}
 	}
 	prev := e.filters
-	e.filters = append(append([]adapter.MITMFilter{}, e.filters...), filter)
+	next := append(append([]storedFilter{}, e.filters...), storedFilter{
+		pub:    filter,
+		urlRE:  urlRE,
+		bodyRE: bodyRE,
+	})
+	slices.SortStableFunc(next, func(a, b storedFilter) int {
+		return cmp.Compare(a.pub.Priority, b.pub.Priority)
+	})
+	e.filters = next
 	if err := e.writeLocked(); err != nil {
 		e.filters = prev
 		return err
@@ -308,9 +539,9 @@ func (e *Engine) RemoveFilter(id string) error {
 	e.access.Lock()
 	defer e.access.Unlock()
 	for i, item := range e.filters {
-		if item.ID == id {
+		if item.pub.ID == id {
 			prev := e.filters
-			next := append([]adapter.MITMFilter{}, e.filters[:i]...)
+			next := append([]storedFilter{}, e.filters[:i]...)
 			e.filters = append(next, e.filters[i+1:]...)
 			if err := e.writeLocked(); err != nil {
 				e.filters = prev
@@ -325,7 +556,11 @@ func (e *Engine) RemoveFilter(id string) error {
 func (e *Engine) Filters() []adapter.MITMFilter {
 	e.access.Lock()
 	defer e.access.Unlock()
-	return append([]adapter.MITMFilter{}, e.filters...)
+	out := make([]adapter.MITMFilter, 0, len(e.filters))
+	for _, item := range e.filters {
+		out = append(out, item.pub)
+	}
+	return out
 }
 
 func (e *Engine) Match(metadata *adapter.InboundContext) bool {
@@ -347,9 +582,10 @@ func (e *Engine) Match(metadata *adapter.InboundContext) bool {
 	if skipped {
 		return false
 	}
-	// 为什么: 未配置任何范围白名单时默认放行解密全部带 SNI/Fqdn 流量，降低抓包上手门槛；配置白名单后则收紧为白名单模式。
+	// 为什么: 仅在未启用白名单限制（纯全局抓包）时，空 Scope 才放行全部带 SNI/Fqdn 流量；
+	// 若用户曾配置白名单/分组但已全部停用（scopeRestricted=true），则必须拒绝解密以免误扩大抓包面。
 	if len(scopes) == 0 {
-		return true
+		return !e.scopeRestricted.Load()
 	}
 	for _, scope := range scopes {
 		if matchScope(scope, host, *metadata) {
@@ -557,13 +793,13 @@ func (e *Engine) publish(event adapter.MITMCaptureEvent) {
 	}
 }
 
-func (e *Engine) snapshotFilters() []adapter.MITMFilter {
+func (e *Engine) snapshotFilters() []storedFilter {
 	if !e.enabled.Load() {
 		return nil
 	}
 	e.access.Lock()
 	defer e.access.Unlock()
-	out := append([]adapter.MITMFilter{}, e.filters...)
+	out := append([]storedFilter{}, e.filters...)
 	return out
 }
 
